@@ -846,6 +846,29 @@ func TestSlowOwnerNotification(t *testing.T) {
 	}
 }
 
+func TestOwnerNotifiedAfterUserFlood(t *testing.T) {
+	stubDownloader(t, "echo 'ERROR: private video' >&2; exit 1")
+	admin, attempts, errs := adminChatID, statsAttempts, statsErrors
+	t.Cleanup(func() { adminChatID, statsAttempts, statsErrors = admin, attempts, errs })
+	adminChatID = 42
+	var calls []string
+	b := testBot(t, func(r *http.Request) string {
+		chat := r.FormValue("chat_id")
+		calls = append(calls, filepath.Base(r.URL.Path)+"/"+chat)
+		if chat == "11" && len(calls) == 2 {
+			return `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`
+		}
+		if chat == "42" && !strings.Contains(r.FormValue("text"), "private video") {
+			t.Error("владелец не получил причину ошибки")
+		}
+		return ""
+	})
+	handleVideoURL(t.Context(), b, 11, 11, "Иван", "https://8.8.8.8/video")
+	if strings.Join(calls, ",") != "sendMessage/11,sendMessage/11,sendMessage/42" {
+		t.Fatalf("вызовы Telegram: %v", calls)
+	}
+}
+
 func TestDeleteStatusAfterFlood(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
@@ -897,20 +920,29 @@ func TestUnescapePercent(t *testing.T) {
 }
 
 func TestMaxFilesizeInTitle(t *testing.T) {
-	stubDownloader(t, `
+	stubDownloader(t, completeDownload+`
 case "$args" in
- *res:240*) echo '[download] Destination: File is larger than max-filesize.mp4';;
- *) echo '[download] File is larger than max-filesize (x)';;
-esac
-`+completeDownload+`
-case "$args" in
- *"-f best[ext=mp4]"*) ;;
- *) echo '{"filepath":"'"$PWD"'/A.f140.m4a"}' > result.json;;
+ *"-f best[ext=mp4]"*res:240*) echo '[download] Destination: File is larger than max-filesize.mp4';;
+ *) echo '[download] File is larger than max-filesize (x)'
+    echo '{"filepath":"'"$PWD"'/A.f140.m4a"}' > result.json;;
 esac
 `)
 	r, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
 	if err != nil || r == nil || filepath.Base(r.filePath) != "Film.final2.mp4" {
 		t.Fatalf("неверный выбор файла: %+v %v", r, err)
+	}
+}
+
+func TestSplit240BeforeMuxed(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+ *"-f best[ext=mp4]"*) echo 'ERROR: готовый файл выбран раньше 240p' >&2; exit 1;;
+ *"-f bv["*res:240*) ;;
+ *) echo '[download] File is larger than max-filesize (x)'; exit 0;;
+esac
+`+completeDownload)
+	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
+		t.Fatalf("пропущены раздельные дорожки 240p: %v", err)
 	}
 }
 
@@ -928,6 +960,21 @@ wait
 	}
 	if _, err := os.Stat(filepath.Join(downloadDir, "child")); !os.IsNotExist(err) {
 		t.Fatal("дочерний процесс пережил отмену")
+	}
+}
+
+func TestDownloadKillsChildrenOnFailure(t *testing.T) {
+	stubDownloader(t, `
+(sleep 0.4; echo survived > child) >/dev/null 2>&1 &
+exit 1
+`)
+	_, err := runYtDlpDownload(t.Context(), downloadDir, ytDlpArgs(downloadDir, "res:720", false), nil)
+	if err == nil {
+		t.Fatal("проигнорирована ошибка загрузчика")
+	}
+	time.Sleep(600 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(downloadDir, "child")); !os.IsNotExist(err) {
+		t.Fatal("дочерний процесс пережил ошибку загрузчика")
 	}
 }
 

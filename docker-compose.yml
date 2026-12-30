@@ -9,9 +9,9 @@ services:
   bot:
     # Собираем образ из Dockerfile в текущей директории
     build: .
-    # Только для установки сетевых правил до перехода на botuser.
+    # KILL нужен процессу init для передачи SIGTERM боту после перехода на botuser.
     cap_drop: [ALL]
-    cap_add: [NET_ADMIN, SETUID, SETGID]
+    cap_add: [NET_ADMIN, SETUID, SETGID, KILL]
     security_opt: [no-new-privileges:true]
 
     # Политика перезапуска:

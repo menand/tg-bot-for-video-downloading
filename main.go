@@ -1023,11 +1023,10 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 		return
 	}
 	reportFailure := func(text, reason string) {
+		notification = downloadFailNotifyText(requester, url, reason)
 		if wait := floodDelay(sendTextWithRetry(ctx, b, chatID, text)); wait > 0 {
 			resumeAt = time.Now().Add(wait)
-			return
 		}
-		notification = downloadFailNotifyText(requester, url, reason)
 	}
 
 	if errors.Is(err, context.Canceled) {
@@ -1299,8 +1298,11 @@ watch:
 	}
 	stdoutW.flush()
 	stderrW.flush()
-	if errors.Is(err, exec.ErrWaitDelay) {
-		cmd.Cancel()
+	// При аварии загрузчика Wait возвращает ExitError даже при зависших потомках.
+	if err != nil {
+		if killErr := cmd.Cancel(); killErr != nil && !errors.Is(killErr, syscall.ESRCH) {
+			log.Printf("[yt-dlp] не удалось завершить группу процессов: %v", killErr)
+		}
 	}
 	if tooLarge {
 		err = errVideoTooLarge
@@ -1655,6 +1657,7 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		"res:480,codec:avc:m4a",
 		"res:360,codec:avc:m4a",
 		"res:240,codec:avc:m4a",
+		"res:240,codec:avc:m4a", // Готовый файл пробуем отдельно после раздельных дорожек 240p.
 	}
 
 	var lastErr error
