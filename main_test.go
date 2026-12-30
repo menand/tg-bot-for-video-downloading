@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -734,5 +735,215 @@ func TestFloodOnProgress(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) > 0 {
 		t.Fatalf("не очищены файлы: %v %v", entries, err)
+	}
+}
+
+func TestEnvReadFailure(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := loadEnvFile(); err != nil {
+		t.Fatalf("отсутствие .env допустимо: %v", err)
+	}
+	t.Setenv("ALLOWED_USER_IDS", "")
+	for _, line := range []string{"ALLOWED_USER_IDS=" + strings.Repeat("123456789,", 6700), "ALLOWED_USER_IDS=11\x00"} {
+		if err := os.WriteFile(".env", []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := loadEnvFile(); err == nil {
+			t.Fatal("ошибка чтения белого списка проигнорирована")
+		}
+	}
+	t.Setenv("ALLOWED_USER_IDS", "42")
+	if err := os.WriteFile(".env", []byte("ALLOWED_USER_IDS=11"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEnvFile(); err != nil || os.Getenv("ALLOWED_USER_IDS") != "42" {
+		t.Fatalf("нарушен приоритет окружения: %v", err)
+	}
+}
+
+func TestHandlerLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		active := make(chan struct{}, 12)
+		var client telegramStub = func(req *http.Request) string {
+			if req.FormValue("offset") == "13" {
+				<-req.Context().Done()
+				return `{"ok":true,"result":[]}`
+			}
+			var updates []string
+			for i := 1; i <= 12; i++ {
+				updates = append(updates, fmt.Sprintf(`{"update_id":%d,"message":{"text":"test"}}`, i))
+			}
+			return `{"ok":true,"result":[` + strings.Join(updates, ",") + `]}`
+		}
+		opts := append(botOptions(), bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client), bot.WithDefaultHandler(func(context.Context, *bot.Bot, *models.Update) {
+			active <- struct{}{}
+			<-ctx.Done()
+		}))
+		b, err := bot.New("1:test", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go b.Start(ctx)
+		synctest.Wait()
+		if len(active) != 10 {
+			t.Fatalf("одновременно запущено обработчиков: %d", len(active))
+		}
+	})
+}
+
+func TestForbiddenBeforeDownload(t *testing.T) {
+	attempts, errs := statsAttempts, statsErrors
+	t.Cleanup(func() { statsAttempts, statsErrors = attempts, errs })
+	stubDownloader(t, `touch ../started`+completeDownload)
+	for _, code := range []int{401, 403, 429} {
+		calls := 0
+		b := testBot(t, func(r *http.Request) string {
+			calls++
+			return fmt.Sprintf(`{"ok":false,"error_code":%d,"parameters":{"retry_after":90}}`, code)
+		})
+		handleVideoURL(t.Context(), b, 11, 11, "тест", "https://8.8.8.8/video")
+		_, err := os.Stat(filepath.Join(downloadDir, "started"))
+		if calls != 1 || !os.IsNotExist(err) || len(downloadSem) != 0 || len(perChatActive) != 0 {
+			t.Fatalf("%d: вызовов %d, загрузчик %v", code, calls, err)
+		}
+	}
+}
+
+func TestSlowOwnerNotification(t *testing.T) {
+	stubDownloader(t, completeDownload)
+	admin, attempts, errs := adminChatID, statsAttempts, statsErrors
+	t.Cleanup(func() { adminChatID, statsAttempts, statsErrors = admin, attempts, errs })
+	adminChatID = 42
+	var calls []string
+	b := testBot(t, func(r *http.Request) string {
+		method := filepath.Base(r.URL.Path)
+		maxWait := 10 * time.Second
+		switch {
+		case method == "deleteMessage":
+			maxWait = 5 * time.Second
+		case method == "sendMessage" && r.FormValue("chat_id") == "42":
+		default:
+			return ""
+		}
+		calls = append(calls, method)
+		deadline, ok := r.Context().Deadline()
+		if !ok || time.Until(deadline) > maxWait || len(downloadSem) != 0 || len(perChatActive) != 0 {
+			t.Errorf("%s: нет таймаута или не освобождены слоты", method)
+		}
+		if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) != 0 {
+			t.Errorf("%s: остались файлы %v %v", method, entries, err)
+		}
+		if method == "deleteMessage" {
+			return `{"ok":true,"result":true}`
+		}
+		return ""
+	})
+	handleVideoURL(t.Context(), b, 11, 11, "тест", "https://8.8.8.8/video")
+	if strings.Join(calls, ",") != "deleteMessage,sendMessage" {
+		t.Fatal(calls)
+	}
+}
+
+func TestDeleteStatusAfterFlood(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := make(chan time.Duration, 3)
+		b := testBot(t, func(r *http.Request) string {
+			calls <- time.Since(start)
+			if time.Since(start) == 0 {
+				return `{"ok":false,"error_code":429,"parameters":{"retry_after":7}}`
+			}
+			return `{"ok":true,"result":true}`
+		})
+		deleteStatus(t.Context(), b, 11, 12, time.Time{})
+		deleteStatus(t.Context(), b, 11, 13, start.Add(90*time.Second))
+		if len(calls) != 1 || time.Since(start) != 0 {
+			t.Fatal("обработчик ждал или не выдержал паузу")
+		}
+		time.Sleep(91 * time.Second)
+		synctest.Wait()
+		if len(calls) != 3 || <-calls != 0 || <-calls != 7*time.Second || <-calls != 90*time.Second {
+			t.Fatal("не соблюдена пауза перед удалением статуса")
+		}
+	})
+}
+
+func TestLongNotification(t *testing.T) {
+	link := "https://example.com/" + strings.Repeat("я", 4050)
+	reason := strings.Repeat("🙃", 4500)
+	shorter := "https://example.com/" + strings.Repeat("я", 3900)
+	if !strings.Contains(downloadFailNotifyText("Иван", shorter, "ошибка"), shorter) {
+		t.Fatal("ссылка обрезана без необходимости")
+	}
+	for _, msg := range []string{downloadNotifyText("Иван", link, "файл.mp4", 2048, time.Second), downloadFailNotifyText("Иван", link, reason)} {
+		if !utf8.ValidString(msg) || utf8.RuneCountInString(msg) > maxMessageLen || (!strings.Contains(msg, "файл.mp4") && !strings.Contains(msg, "🙃")) {
+			t.Fatal("потерян результат или превышен лимит")
+		}
+	}
+	var text string
+	b := testBot(t, func(r *http.Request) string { text = r.FormValue("text"); return "" })
+	sendTextWithRetry(t.Context(), b, 11, reason)
+	if utf8.RuneCountInString(text) != maxMessageLen || !strings.HasSuffix(text, "…") {
+		t.Fatal("неверная длина ошибки")
+	}
+}
+
+func TestUnescapePercent(t *testing.T) {
+	if got := unescapePercent("100% %zz %2f%2F %0 %+1 %"); got != "100% %zz // %0 %+1 %" {
+		t.Fatal(got)
+	}
+}
+
+func TestMaxFilesizeInTitle(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+ *res:240*) echo '[download] Destination: File is larger than max-filesize.mp4';;
+ *) echo '[download] File is larger than max-filesize (x)';;
+esac
+`+completeDownload+`
+case "$args" in
+ *"-f best[ext=mp4]"*) ;;
+ *) echo '{"filepath":"'"$PWD"'/A.f140.m4a"}' > result.json;;
+esac
+`)
+	r, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+	if err != nil || r == nil || filepath.Base(r.filePath) != "Film.final2.mp4" {
+		t.Fatalf("неверный выбор файла: %+v %v", r, err)
+	}
+}
+
+func TestDownloadKillsChildren(t *testing.T) {
+	stubDownloader(t, `
+(sleep 0.5; echo survived > child) &
+echo 'PROG:5%|1|20|2'
+wait
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := runYtDlpDownload(ctx, downloadDir, ytDlpArgs(downloadDir, "res:720", false), func(_, _, _, _ string) { cancel() })
+	if err == nil || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("загрузка не отменена: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(downloadDir, "child")); !os.IsNotExist(err) {
+		t.Fatal("дочерний процесс пережил отмену")
+	}
+}
+
+func TestDownloadSize(t *testing.T) {
+	dir := t.TempDir()
+	for i, size := range []int64{maxFileSize, maxFileSize, 21 << 20} {
+		name := filepath.Join(dir, fmt.Sprint(i))
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(name, size); err != nil {
+			t.Fatal(err)
+		}
+		err := checkDownloadSize(dir)
+		if (i < 2 && err != nil) || (i == 2 && !errors.Is(err, errVideoTooLarge)) {
+			t.Fatalf("файлов %d: %v", i+1, err)
+		}
 	}
 }
