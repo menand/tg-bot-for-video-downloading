@@ -899,17 +899,37 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 		}
 	}()
 
+	var resumeAt time.Time
 	setStatus := func(text string) {
-		if statusMsg == nil {
+		if statusMsg == nil || time.Now().Before(resumeAt) {
 			return
 		}
 		editCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		b.EditMessageText(editCtx, &bot.EditMessageTextParams{
-			ChatID:    chatID,
-			MessageID: statusMsg.ID,
-			Text:      text,
+		_, err := b.EditMessageText(editCtx, &bot.EditMessageTextParams{
+			ChatID: chatID, MessageID: statusMsg.ID, Text: text,
 		})
+		var flood *bot.TooManyRequestsError
+		if errors.As(err, &flood) {
+			log.Printf("[send] обновление статуса ограничено Telegram: %v", err)
+			resumeAt = time.Now().Add(time.Duration(max(1, flood.RetryAfter)) * time.Second)
+		}
+	}
+	// Пока yt-dlp работает, пауза Telegram может истечь сама.
+	readyToSend := func() bool {
+		wait := time.Until(resumeAt)
+		if wait <= 0 {
+			return true
+		}
+		if wait <= time.Minute {
+			select {
+			case <-time.After(wait):
+				return true
+			case <-ctx.Done():
+			}
+		}
+		statusMsg = nil
+		return false
 	}
 
 	// Медленный Telegram не должен останавливать чтение stdout и stderr загрузчика.
@@ -946,6 +966,12 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 	downloadDuration := time.Since(dlStart)
 	close(progress)
 	edits.Wait()
+	if result != nil {
+		defer removeDownloadDir(filepath.Dir(result.filePath))
+	}
+	if !readyToSend() {
+		return
+	}
 
 	if errors.Is(err, context.Canceled) {
 		// остановка бота: сообщения уже не дойдут, в статистику не считаем
@@ -971,8 +997,6 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 		notifyOwner(ctx, b, uid, downloadFailNotifyText(requester, url, userMsg))
 		return
 	}
-
-	defer removeDownloadDir(filepath.Dir(result.filePath))
 
 	info, err := os.Stat(result.filePath)
 	if err != nil {
@@ -1013,6 +1037,9 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 	caption = truncateUTF8(caption, maxCaptionLen)
 
 	setStatus("Отправляю видео…")
+	if !readyToSend() {
+		return
+	}
 	select {
 	case sendSem <- struct{}{}:
 	case <-ctx.Done():
@@ -1364,6 +1391,10 @@ func resolveVideoSource(ctx context.Context, pageURL string) string {
 		return pageURL
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Printf("[source] источник не определён: HTTP %d", resp.StatusCode)
+		return pageURL
+	}
 	const maxPageSize = 2 * 1024 * 1024
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageSize+1))
 	if err != nil {

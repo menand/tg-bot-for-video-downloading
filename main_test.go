@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -673,5 +674,65 @@ func TestDownloadResultRejectsInvalidPaths(t *testing.T) {
 		if _, _, err := readDownloadResult(dir); err == nil {
 			t.Errorf("принят путь %s", path)
 		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (fn roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func TestYandexErrorPage(t *testing.T) {
+	old := sourceClient
+	defer func() { sourceClient = old }()
+	sourceClient = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(`<a href="https://vk.com/video-1_2">Ещё</a>`))}, nil
+	})}
+	const url = "https://yandex.ru/video/preview/123"
+	got := resolveVideoSource(t.Context(), url)
+	if got != url {
+		t.Errorf("404: получено %s", got)
+	}
+}
+
+func TestChatSlots(t *testing.T) {
+	var wg sync.WaitGroup
+	winners := make(chan bool, 100)
+	for range 100 {
+		wg.Go(func() {
+			if acquireChatSlot(11) {
+				winners <- true
+			}
+		})
+	}
+	wg.Wait()
+	if len(winners) != 1 {
+		t.Fatalf("одновременно допущено %d", len(winners))
+	}
+	releaseChatSlot(11)
+	if !acquireChatSlot(11) {
+		t.Fatal("слот не освобождён")
+	}
+	releaseChatSlot(11)
+}
+
+func TestFloodOnProgress(t *testing.T) {
+	stubDownloader(t, "echo 'PROG:5%|1|20|2'\n"+completeDownload)
+	attempts, errs := statsAttempts, statsErrors
+	t.Cleanup(func() { statsAttempts, statsErrors = attempts, errs })
+	var calls []string
+	b := testBot(t, func(r *http.Request) string {
+		method := filepath.Base(r.URL.Path)
+		calls = append(calls, method)
+		if method == "editMessageText" {
+			return `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`
+		}
+		return ""
+	})
+	handleVideoURL(t.Context(), b, 11, 11, "тест", "https://8.8.8.8/video")
+	if strings.Join(calls, ",") != "sendMessage,editMessageText" {
+		t.Fatalf("повторный запрос в период ограничения: %v", calls)
+	}
+	if entries, err := os.ReadDir(downloadDir); err != nil || len(entries) > 0 {
+		t.Fatalf("не очищены файлы: %v %v", entries, err)
 	}
 }
