@@ -1,0 +1,130 @@
+"""Запускать из каталога проекта на VPS. HEAD отмечает последний успешный деплой."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+
+PROJECT = Path.cwd().name
+IMAGE = PROJECT + "-bot"
+PENDING = Path(".git/video-deploy.pending")
+COMPOSE = ["docker", "compose", "-p", PROJECT, "-f", "-"]
+
+
+def run(*args, data=None, timeout=60):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True,
+                          timeout=timeout).stdout.decode().strip()
+
+
+def notify(text):
+    print(text, flush=True)
+    try:
+        # Читаем .env по правилам Compose. Токен не попадает в аргументы процесса и журнал.
+        config = run(*COMPOSE, "config", "--format", "json",
+                     data=b"services: {bot: {image: unused, env_file: .env}}")
+        env = json.loads(config)["services"]["bot"]["environment"]
+        url = "https://api.telegram.org/bot" + env["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
+        body = urlencode({"chat_id": env["ADMIN_CHAT_ID"], "text": text}).encode()
+        with urlopen(url, body, timeout=10) as response:
+            if not json.load(response)["ok"]:
+                raise ValueError()
+    except Exception as err:
+        print("Не удалось отправить уведомление в Telegram:", type(err).__name__)
+
+
+def start(spec, tag):
+    run("docker", "tag", IMAGE + ":" + tag, IMAGE)
+    run(*COMPOSE, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "bot",
+        data=spec, timeout=120)
+    cid = run(*COMPOSE, "ps", "-aq", "bot", data=spec)
+    # Сообщение появляется после проверки yt-dlp, авторизации в Telegram и подготовки каталога.
+    deadline = time.monotonic() + 90
+    ready = None
+    while time.monotonic() < deadline:
+        status = run("docker", "inspect", "-f", "{{.State.Running}} {{.RestartCount}}", cid)
+        if status != "true 0":
+            raise RuntimeError("контейнер остановлен или перезапущен")
+        if ready is None:
+            logs = subprocess.check_output(["docker", "logs", "--tail", "300", cid],
+                                           stderr=subprocess.STDOUT, timeout=10)
+            if "Бот запущен (admin=".encode() in logs:
+                ready = time.monotonic()
+        elif time.monotonic() - ready >= 10:
+            return
+        time.sleep(2)
+    raise RuntimeError("бот не запустился за 90 секунд")
+
+
+def rollback(old):
+    start(Path("docker-compose.yml").read_bytes(), "rollback")
+    PENDING.unlink()
+    notify(f"↩️ Видеобот. Выполнен откат на {old[:8]}, запуск проверен.")
+
+
+def deploy():
+    stage = "проверка репозитория"
+    try:
+        if run("git", "branch", "--show-current") != "main" or run("git", "status", "--porcelain"):
+            raise RuntimeError("нужна чистая ветка main")
+        old = run("git", "rev-parse", "HEAD")
+        # Восстановление после прерывания между заменой контейнера и записью HEAD.
+        if PENDING.exists():
+            if PENDING.read_text() != old:
+                stage = "откат после прерванного обновления"
+                rollback(old)
+                return 1
+            PENDING.unlink()
+
+        stage = "проверка GitHub"
+        run("git", "fetch", "--quiet", "origin", "main")
+        new = run("git", "rev-parse", "FETCH_HEAD")
+        if new == old:
+            return 0
+        run("git", "merge-base", "--is-ancestor", old, new)
+        stage = f"сборка и тесты {new[:8]}"
+        print(f"Обновление видеобота {old[:8]} → {new[:8]}", flush=True)
+        spec = subprocess.check_output(["git", "show", new + ":docker-compose.yml"])
+        run(*COMPOSE, "config", "-q", data=spec)
+        # В сборку попадают только файлы проверяемого коммита, без .env и data.
+        archive = subprocess.check_output(["git", "archive", new])
+        run("docker", "build", "--build-arg", "DEPLOY_COMMIT=" + new,
+            "-t", IMAGE + ":candidate", "-", data=archive, timeout=1200)
+        stage = f"сохранение версии {old[:8]}"
+        cid = run("docker", "compose", "-p", PROJECT, "ps", "-q", "bot")
+        previous = run("docker", "inspect", "-f", "{{.Image}}", cid)
+        run("docker", "tag", previous, IMAGE + ":rollback")
+        PENDING.write_text(new)
+        stage = f"запуск {new[:8]}"
+        try:
+            start(spec, "candidate")
+            # Fast-forward именно на проверенный SHA, даже если на GitHub уже есть новый пуш.
+            run("git", "merge", "--ff-only", new)
+        except Exception as err:
+            print(err, file=sys.stderr)
+            notify(f"❌ Видеобот. Не удалось завершить {stage}. Возвращаю {old[:8]}.")
+            stage = f"откат на {old[:8]}. Требуется ручная проверка"
+            rollback(old)
+            return 1
+        PENDING.unlink()
+        notify(f"✅ Видеобот обновлён {old[:8]} → {new[:8]}. Тесты и запуск прошли успешно.")
+        return 0
+    except Exception as err:
+        print(err, file=sys.stderr)
+        notify(f"❌ Видеобот. Ошибка на этапе «{stage}». Подробности в журнале VPS.")
+        return 1
+
+
+if __name__ == "__main__":
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    with open(".git/video-deploy.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(0)
+        sys.exit(deploy())

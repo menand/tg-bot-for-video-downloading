@@ -1,0 +1,82 @@
+"""Проверка с локальным Git и одноразовыми контейнерами, без настоящего Telegram."""
+
+import io
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from unittest.mock import patch
+from urllib.parse import parse_qs
+
+import deploy
+
+
+def commit(source, dockerfile):
+    (source / "Dockerfile").write_text("FROM alpine:3.25.1\nARG DEPLOY_COMMIT\n" + dockerfile)
+    git = ["git", "-C", str(source)]
+    subprocess.run(git + ["add", "Dockerfile", "docker-compose.yml"], check=True)
+    subprocess.run(git + ["-c", "user.name=Тест", "-c", "user.email=test@example.invalid",
+                          "commit", "-qm", "Тест"], check=True)
+    return deploy.run(*git, "rev-parse", "HEAD")
+
+
+def check(root):
+    source = root / "origin"
+    deploy.run("git", "init", "-q", "-b", "main", str(source))
+    (source / "docker-compose.yml").write_text("""
+services:
+  bot:
+    build: .
+    network_mode: none
+    stop_grace_period: 1s
+""")
+    good = 'CMD ["sh", "-c", "echo Бот запущен \'(admin=42)\'; exec sleep 300"]\n'
+    old = commit(source, good)
+    project = "video-test-" + root.name.lower()
+    deploy.run("git", "clone", "-q", str(source), project)
+    os.chdir(project)
+    Path(".env").write_text("TELEGRAM_BOT_TOKEN=test\nADMIN_CHAT_ID=42\n")
+    Path(".git/info/exclude").write_text(".env\n")
+    compose = ["docker", "compose", "-p", project]
+    image = project + "-bot"
+    messages = []
+
+    def telegram(url, body, timeout):
+        data = parse_qs(body.decode())
+        assert data["chat_id"] == ["42"] and "test" not in data["text"][0]
+        messages.append(data["text"][0])
+        return io.BytesIO(b'{"ok":true}')
+
+    def current():
+        return deploy.run(*compose, "ps", "-q", "bot")
+
+    try:
+        deploy.run(*compose, "up", "-d", "--build")
+        first = current()
+        with patch.object(deploy, "PROJECT", project), patch.object(deploy, "IMAGE", image), \
+                patch.object(deploy, "COMPOSE", compose + ["-f", "-"]), patch.object(deploy, "urlopen", telegram):
+            assert deploy.deploy() == 0 and not messages
+            commit(source, "RUN false\n")
+            assert deploy.deploy() == 1 and current() == first and len(messages) == 1
+            commit(source, 'CMD ["false"]\n')
+            assert deploy.deploy() == 1 and current() and current() != first
+            assert deploy.run("git", "rev-parse", "HEAD") == old and "откат" in messages[-1]
+            new = commit(source, "ENV VERSION=2\n" + good)
+            assert deploy.deploy() == 0 and deploy.run("git", "rev-parse", "HEAD") == new
+            assert new[:8] in messages[-1] and not deploy.PENDING.exists()
+            last = current()
+            assert deploy.deploy() == 0 and current() == last and len(messages) == 4
+            # Прерывание после записи HEAD уже не требует отката.
+            deploy.PENDING.write_text(new)
+            assert deploy.deploy() == 0 and not deploy.PENDING.exists() and current() == last
+    finally:
+        deploy.run(*compose, "down", "-t", "1")
+        subprocess.run(["docker", "image", "rm", image, image + ":rollback", image + ":candidate"])
+        os.chdir(root)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    os.chdir(root)
+    check(root)
+    print("Проверки автодеплоя прошли успешно.")

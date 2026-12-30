@@ -4,7 +4,10 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
-RUN CGO_ENABLED=0 go build -o /telegram-bot .
+ENV CGO_ENABLED=0
+RUN go vet -tags integration ./... && \
+    go test -c -tags integration -o /bot.test . && \
+    go build -o /telegram-bot .
 
 FROM alpine:3.25.1
 
@@ -26,4 +29,9 @@ RUN adduser -D -g '' botuser && \
 
 COPY --from=builder /telegram-bot /telegram-bot
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/
+ARG DEPLOY_COMMIT
+LABEL org.opencontainers.image.revision=$DEPLOY_COMMIT
+# Проверяем загрузчик в окружении бота без внешней сети и без тестового бинарника в образе.
+RUN --network=none --mount=type=bind,from=builder,source=/bot.test,target=/bot.test \
+    /bot.test -test.timeout=3m
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
