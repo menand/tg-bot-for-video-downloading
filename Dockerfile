@@ -1,4 +1,4 @@
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -6,17 +6,17 @@ RUN go mod download
 COPY *.go ./
 RUN CGO_ENABLED=0 go build -o /telegram-bot .
 
-FROM alpine:3.24
+FROM alpine:3.25.1
 
 # deno — JS-runtime для решения JS-челленджей YouTube (yt-dlp EJS, см. wiki/EJS)
 RUN apk add --no-cache ca-certificates ffmpeg python3 py3-pip deno
 
 # yt-dlp через pip, а не PyInstaller-бинарём с GitHub: тот распаковывает себя
 # при каждом запуске (десятки секунд на слабом VPS), pip-версия стартует ~1с.
-# Формат версии у pip — 2026.10.26 (без ведущих нулей в месяце и дне).
+# Формат версии у pip — 2026.12.12 (без ведущих нулей в месяце и дне).
 # [default] обязателен: тянет yt-dlp-ejs (challenge solver скрипты) — без него
 # YouTube отдаёт "Signature solving failed" даже при наличии deno.
-ARG YT_DLP_VERSION=2026.10.26
+ARG YT_DLP_VERSION=2026.12.12
 RUN pip install --no-cache-dir --break-system-packages "yt-dlp[default]==${YT_DLP_VERSION}" && \
     yt-dlp --version
 

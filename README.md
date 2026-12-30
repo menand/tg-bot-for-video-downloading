@@ -4,7 +4,7 @@
 
 ## Требования
 
-- Go 1.26+
+- Go 1.26+ (для проекта выбран Go 1.27.5, при GOTOOLCHAIN=auto загрузится автоматически)
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — для скачивания видео (установи отдельно)
 - **ffmpeg** — обязателен для YouTube и других сайтов с раздельными видео- и аудиопотоками: бот склеивает их в mp4. **ffprobe** (опционально) — для определения длительности видео
 - Токен бота от [@BotFather](https://t.me/BotFather) в Telegram
@@ -115,7 +115,7 @@ docker compose restart bot
 docker compose down
 
 # Обновить
-git pull && docker compose down && docker-compose up -d --build
+git pull && docker compose build --pull --no-cache && docker compose up -d
 ```
 
-Версия yt-dlp пиннится в Dockerfile (`YT_DLP_VERSION`, pip-формат вида `2026.8.19`), обновляй вручную (релизы у yt-dlp выходят нерегулярно).
+Версия yt-dlp пиннится в Dockerfile (`YT_DLP_VERSION`, pip-формат вида `2026.12.12`), обновляй вручную (релизы у yt-dlp выходят нерегулярно).
