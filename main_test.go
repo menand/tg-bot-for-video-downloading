@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
+
+	"github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
 )
 
 func TestInstagramLoginRetryURL(t *testing.T) {
@@ -316,26 +322,6 @@ func TestRotatingLogRotation(t *testing.T) {
 	}
 }
 
-func TestStreamFileRe(t *testing.T) {
-	cases := []struct {
-		name string
-		want bool
-	}{
-		{"Видео с котиком.mp4", false},
-		{"Video by korolyuknatalia_68.mp4", false},
-		{"Foo.f123.bar.mp4", false},              // маркер не перед самим расширением — это часть заголовка
-		{"Movie.final.mp4", false},               // в маркере нужна цифра — иначе это обычный заголовок
-		{"Title.f136.mp4", true},                 // промежуточный поток видео
-		{"Title.f140.m4a", true},                 // промежуточный поток аудио
-		{"ns.fdash-1039454408717152v.mp4", true}, // Instagram: id формата dash-…
-	}
-	for _, c := range cases {
-		if got := streamFileRe.MatchString(c.name); got != c.want {
-			t.Errorf("streamFileRe.MatchString(%q) = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
 func TestFindSourceURL(t *testing.T) {
 	cases := []struct {
 		name string
@@ -398,6 +384,11 @@ func TestFindSourceURL(t *testing.T) {
 			"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
 		},
 		{
+			"плеер YouTube важнее рекомендации VK",
+			`<a href="https://vk.com/video-1_2">Ещё</a><iframe src="https://youtube.com/embed/abcdefghijk"></iframe>`,
+			"https://www.youtube.com/watch?v=abcdefghijk",
+		},
+		{
 			"источника нет",
 			`<html><body>просто текст без плееров</body></html>`,
 			"",
@@ -406,6 +397,281 @@ func TestFindSourceURL(t *testing.T) {
 	for _, c := range cases {
 		if got := findSourceURL(c.body); got != c.want {
 			t.Errorf("%s: findSourceURL() = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+type telegramStub func(*http.Request) string
+
+func (fn telegramStub) Do(req *http.Request) (*http.Response, error) {
+	body := fn(req)
+	if body == "" {
+		body = `{"ok":true,"result":{"message_id":12}}`
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func testBot(t *testing.T, fn telegramStub) *bot.Bot {
+	t.Helper()
+	b, err := bot.New("1:test", bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, fn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestPrivateAdmin(t *testing.T) {
+	oldAdmin, oldLog := adminChatID, logPath
+	t.Cleanup(func() { adminChatID, logPath = oldAdmin, oldLog })
+	adminChatID = 11
+	logPath = filepath.Join(t.TempDir(), "bot.log")
+	if err := os.WriteFile(logPath, []byte("тест"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var chats []string
+	b := testBot(t, func(r *http.Request) string {
+		chats = append(chats, r.FormValue("chat_id"))
+		return ""
+	})
+	for _, tc := range []struct {
+		uid, chat int64
+		want      bool
+	}{{11, -77, false}, {12, 12, false}, {11, 11, true}} {
+		if privateAdmin(tc.uid, tc.chat) != tc.want {
+			t.Fatalf("неверный доступ к сессии Instagram для %+v", tc)
+		}
+		logCmd(t.Context(), b, &models.Update{Message: &models.Message{From: &models.User{ID: tc.uid}, Chat: models.Chat{ID: tc.chat}}})
+	}
+	if strings.Join(chats, ",") != "11" {
+		t.Fatalf("получатели журнала: %v", chats)
+	}
+}
+
+func TestCheckDownloadURL(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "0.0.0.0", "10.1.1.1", "172.16.0.1", "192.168.0.1", "169.254.169.254", "100.64.0.1", "[::1]", "[::ffff:127.0.0.1]", "[fc00::1]", "user@8.8.8.8"} {
+		if checkDownloadURL(t.Context(), "http://"+host+"/video") == nil {
+			t.Errorf("принят внутренний адрес %s", host)
+		}
+	}
+	if err := checkDownloadURL(t.Context(), "https://8.8.8.8/watch"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupOrphans(t *testing.T) {
+	oldDir := downloadDir
+	t.Cleanup(func() { downloadDir = oldDir })
+	downloadDir = t.TempDir()
+	stale := filepath.Join(downloadDir, "tg-video-123")
+	active := filepath.Join(downloadDir, "tg-video-456")
+	foreign := filepath.Join(downloadDir, "other")
+	file := filepath.Join(downloadDir, "tg-video-notes.txt")
+	for _, dir := range []string{stale, active, foreign} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(file, []byte("тест"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-48 * time.Hour)
+	for _, path := range []string{stale, foreign, file} {
+		if err := os.Chtimes(path, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupOrphanTempDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("устаревший каталог остался")
+	}
+	for _, path := range []string{active, foreign, file} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSaveSettingsAtomic(t *testing.T) {
+	oldPath, old := settingsPath, settings
+	t.Cleanup(func() { settingsPath, settings = oldPath, old })
+	settingsPath = filepath.Join(t.TempDir(), "settings.json")
+	settings.StartupNotify = true
+	if err := saveSettings(); err != nil {
+		t.Fatal(err)
+	}
+	first, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.StartupNotify = false
+	if err := saveSettings(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.StartupNotify = true
+	loadSettings()
+	if os.SameFile(first, second) || settings.StartupNotify {
+		t.Fatal("файл не заменён целиком")
+	}
+}
+
+func TestRetryTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		n := 0
+		err := retryOnTransient(t.Context(), 3, func() error { n++; return errors.New("connection reset") })
+		if err == nil || n != 3 || time.Since(start) != 3*time.Second {
+			t.Fatalf("попыток %d, прошло %v, ошибка %v", n, time.Since(start), err)
+		}
+		start = time.Now()
+		n = 0
+		err = retryOnTransient(t.Context(), 2, func() error {
+			n++
+			if n == 1 {
+				return &bot.TooManyRequestsError{RetryAfter: 7}
+			}
+			return nil
+		})
+		if err != nil || n != 2 || time.Since(start) != 7*time.Second {
+			t.Fatalf("не выдержана пауза Telegram: %v", err)
+		}
+	})
+}
+
+func stubDownloader(t *testing.T, script string) {
+	t.Helper()
+	old := downloadDir
+	t.Cleanup(func() { downloadDir = old })
+	downloadDir = t.TempDir()
+	bin := filepath.Join(t.TempDir(), "yt-dlp")
+	data := `#!/bin/sh
+set -eu
+case " $* " in *" --no-playlist --playlist-items 1 --no-write-playlist-metafiles "*) ;; *) exit 5;; esac
+args="$*"
+while [ "$1" != "--print-to-file" ]; do shift; done
+case "$2" in after_move:*) ;; *) exit 6;; esac
+cd "$(dirname "$3")"
+` + script
+	if err := os.WriteFile(bin, []byte(data), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YT_DLP_BIN", bin)
+}
+
+const completeDownload = `
+echo video > Film.final2.mp4
+printf '{"filepath":"%s/Film.final2.mp4","duration":10,"width":480,"height":360}' "$PWD" > result.json
+echo '{"duration":70}' > Z.info.json
+echo audio > A.f140.m4a
+`
+
+func TestDownloadLadder(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+  *res:720*) dd if=/dev/zero of=large.mp4 bs=1 count=1 seek=52428800 2>/dev/null
+    printf '{"filepath":"%s/large.mp4"}' "$PWD" > result.json
+    exit 0;;
+  *res:480*) ;;
+  *) exit 7;;
+esac
+`+completeDownload)
+	r, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(r.filePath) != "Film.final2.mp4" || r.duration != 10*time.Second || r.width != 480 || r.height != 360 {
+		t.Fatalf("неверный результат: %+v", r)
+	}
+}
+
+func TestIncompleteVideo(t *testing.T) {
+	stubDownloader(t, `
+echo audio > track.f140.m4a
+touch video.mp4.part
+printf '{"filepath":"%s/track.f140.m4a"}' "$PWD" > result.json
+`)
+	r, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+	if r != nil || !errors.Is(err, errVideoTooLarge) {
+		t.Fatalf("результат: %+v, ошибка: %v", r, err)
+	}
+	if dirs, err := os.ReadDir(downloadDir); err != nil || len(dirs) > 0 {
+		t.Fatalf("не очищены временные файлы: %v %v", dirs, err)
+	}
+}
+
+func TestDownloadAndSend(t *testing.T) {
+	stubDownloader(t, "echo 'PROG:5%|1|20|2'\n"+completeDownload)
+	oldAttempts, oldErrors := statsAttempts, statsErrors
+	t.Cleanup(func() { statsAttempts, statsErrors = oldAttempts, oldErrors })
+	for _, tc := range []struct {
+		name, reply, want string
+		failed            int64
+	}{
+		{"успех", "", "sendVideo", 0},
+		{"формат", `{"ok":false,"error_code":400,"description":"Bad Request: VIDEO_CONTENT_TYPE_INVALID"}`, "sendVideo,sendDocument", 0},
+		{"чат", `{"ok":false,"error_code":400,"description":"chat not found"}`, "sendVideo", 1},
+		{"запрещено", `{"ok":false,"error_code":403,"description":"Forbidden"}`, "sendVideo", 1},
+		{"авторизация", `{"ok":false,"error_code":401,"description":"Unauthorized"}`, "sendVideo", 1},
+		{"лимит", `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`, "sendVideo", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statsAttempts, statsErrors = 0, 0
+			var files []string
+			var progress bool
+			b := testBot(t, func(r *http.Request) string {
+				method := filepath.Base(r.URL.Path)
+				switch method {
+				case "sendVideo", "sendDocument":
+					files = append(files, method)
+					if method == "sendVideo" {
+						return tc.reply
+					}
+				case "editMessageText":
+					deadline, ok := r.Context().Deadline()
+					if !ok || time.Until(deadline) > 2*time.Second {
+						t.Error("нет таймаута обновления статуса")
+					}
+					if strings.Contains(r.FormValue("text"), "5%") {
+						progress = true
+					}
+				case "deleteMessage":
+					return `{"ok":true,"result":true}`
+				}
+				return ""
+			})
+			defaultHandler(t.Context(), b, &models.Update{Message: &models.Message{Text: "https://8.8.8.8/video", From: &models.User{ID: 11}, Chat: models.Chat{ID: 11}}})
+			if !progress || strings.Join(files, ",") != tc.want || statsAttempts != 1 || statsErrors != tc.failed {
+				t.Fatalf("прогресс %v, вызовы %v, попыток %d, ошибок %d", progress, files, statsAttempts, statsErrors)
+			}
+			if len(downloadSem) != 0 || len(sendSem) != 0 || len(perChatActive) != 0 {
+				t.Fatal("заняты слоты")
+			}
+		})
+	}
+}
+
+func TestDownloadResultRejectsInvalidPaths(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "other.mp4")
+	if err := os.WriteFile(outside, []byte("тест"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.mp4")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, "result.json")
+	for _, path := range []string{outside, link, manifest, filepath.Join(dir, "missing.mp4")} {
+		if err := os.WriteFile(manifest, []byte(fmt.Sprintf(`{"filepath":%q}`, path)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readDownloadResult(dir); err == nil {
+			t.Errorf("принят путь %s", path)
 		}
 	}
 }

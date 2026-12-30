@@ -9,7 +9,7 @@ RUN CGO_ENABLED=0 go build -o /telegram-bot .
 FROM alpine:3.25.1
 
 # deno — JS-runtime для решения JS-челленджей YouTube (yt-dlp EJS, см. wiki/EJS)
-RUN apk add --no-cache ca-certificates ffmpeg python3 py3-pip deno
+RUN apk add --no-cache ca-certificates ffmpeg python3 py3-pip deno nftables su-exec
 
 # yt-dlp через pip, а не PyInstaller-бинарём с GitHub: тот распаковывает себя
 # при каждом запуске (десятки секунд на слабом VPS), pip-версия стартует ~1с.
@@ -25,6 +25,5 @@ RUN adduser -D -g '' botuser && \
     chown botuser /data
 
 COPY --from=builder /telegram-bot /telegram-bot
-USER botuser
-
-ENTRYPOINT ["/telegram-bot"]
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
