@@ -125,8 +125,10 @@ def deploy():
         tmp.write_text(f"{old} {new}")
         tmp.replace(PENDING)
         stage = f"запуск {new[:8]}"
+        started = False
         try:
             start(spec, "candidate")
+            started = True
             # Fast-forward именно на проверенный SHA, даже если на GitHub уже есть новый пуш.
             stage = f"слияние {new[:8]}"
             run("git", "merge", "--ff-only", "--no-overwrite-ignore", new)
@@ -135,9 +137,15 @@ def deploy():
             reason = f"Не удалось завершить {stage}"
             if isinstance(err, RuntimeError):
                 reason += f" ({err})"
-            stage = f"откат на {old[:8]} после ошибки на этапе «{stage}». Требуется ручная проверка"
-            rollback(old, new, reason)
-            return 1
+            # Таймаут возможен уже после записи HEAD, например в post-merge.
+            stage = f"проверка HEAD после ошибки на этапе «{stage}». Требуется ручная проверка"
+            head = run("git", "rev-parse", "HEAD") if started else old
+            if head == old:
+                stage = f"откат на {old[:8]}. Требуется ручная проверка"
+                rollback(old, new, reason)
+                return 1
+            if head != new:
+                raise RuntimeError("HEAD изменился, требуется ручная проверка")
         PENDING.unlink()
         notify(f"✅ Видеобот обновлён {old[:8]} → {new[:8]}. Тесты и запуск прошли успешно.")
         return 0

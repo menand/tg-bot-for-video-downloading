@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -95,7 +96,7 @@ func TestInvalidVideo(t *testing.T) {
 	}
 }
 
-func TestVideoWithoutPackets(t *testing.T) {
+func TestTruncatedVideo(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty.mp4")
 	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
 		"color=size=128x72:duration=1", "-c:v", "libx264", "-movflags", "+faststart", path)
@@ -111,7 +112,17 @@ func TestVideoWithoutPackets(t *testing.T) {
 	if offset < 0 {
 		t.Fatal("в MP4 нет блока mdat")
 	}
-	for _, size := range []int{offset + 4 + (len(data)-offset-4)*3/4, offset + 4} {
+	out, err := exec.CommandContext(t.Context(), "ffprobe", "-v", "error", "-read_intervals", "%+#2",
+		"-show_entries", "packet=pos", "-of", "csv=p=0", path).Output()
+	positions := strings.Fields(string(out))
+	if err != nil || len(positions) != 2 {
+		t.Fatalf("позиции пакетов: %q, %v", out, err)
+	}
+	second, err := strconv.Atoi(positions[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{offset + 4 + (len(data)-offset-4)*3/4, second, offset + 4} {
 		if err := os.Truncate(path, int64(size)); err != nil {
 			t.Fatal(err)
 		}

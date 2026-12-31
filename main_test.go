@@ -164,6 +164,9 @@ func TestExtractFirstURL(t *testing.T) {
 		{"https://example.org/a_(b)", "https://example.org/a_(b)"},
 		{"https://example.org/1\u00a0текст", "https://example.org/1"},
 		{"Смотри «HTTPS://example.org/AbC».", "https://example.org/AbC"},
+		{"Смотри («HTTPS://example.org/a»).", "https://example.org/a"},
+		{"«(https://example.org/a_(b))»", "https://example.org/a_(b)"},
+		{"«“https://example.org/a!”»", "https://example.org/a!"},
 		{"“Http://example.org/a”", "http://example.org/a"},
 		{"https://example.org/a'", "https://example.org/a'"},
 	}
@@ -533,6 +536,31 @@ func TestFindSourceURL(t *testing.T) {
 			"экранирование JSON в адресе плеера VK",
 			`{"embedUrl":"https:\/\/vk.com\/video_ext.php?oid=-1\u0026id=8"}<a href="https://ok.ru/video/1234">`,
 			"https://vkvideo.ru/video-1_8",
+		},
+		{
+			"имя сервиса в пути чужого плеера",
+			`<iframe src="//example.org/cache/ok.ru/video/999"></iframe><iframe src="//vk.com/video-1_8">`,
+			"https://vkvideo.ru/video-1_8",
+		},
+		{
+			"имя сервиса в пути запасной ссылки",
+			`<a href="https://example.org/cache/ok.ru/video/999"><a href="//example.org/a=ok.ru/video/999">`,
+			"",
+		},
+		{
+			"экранированный адрес плеера в одинарных кавычках",
+			`{'embedUrl':'https:\/\/www.youtube.com\/embed\/abcdefghijk'}`,
+			"https://www.youtube.com/watch?v=abcdefghijk",
+		},
+		{
+			"экранирование JSON в запасной ссылке",
+			`{"videoUrl":"https:\/\/vk.com\/video-1_8"}<a href="https://ok.ru/video/1234">`,
+			"https://vkvideo.ru/video-1_8",
+		},
+		{
+			"экранированный лишний символ в ID YouTube",
+			`{"embedUrl":"https://youtube.com/embed/abcdefghijk\u006c"}`,
+			"",
 		},
 	}
 	for _, c := range cases {
@@ -1832,16 +1860,47 @@ func TestProbeVideo(t *testing.T) {
 	}
 }
 
-func TestProbeFailureStopsLadder(t *testing.T) {
-	stubDownloader(t, "echo try >> ../tries\n"+completeDownload)
-	probe := filepath.Join(filepath.Dir(ytDlpBin()), "ffprobe")
-	if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+func TestProbeEditedMP4(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	script := `#!/bin/sh
+case "$*" in
+  *"-ignore_editlist true"*) packets=50; duration=2;;
+  *) packets=25; duration=1;;
+esac
+printf '{"streams":[{"codec_type":"video","nb_frames":"50","nb_read_packets":"%s"}],"format":{"format_name":"mov,mp4","duration":"%s"}}' "$packets" "$duration"
+`
+	if err := os.WriteFile(filepath.Join(dir, "ffprobe"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
-	tries, readErr := os.ReadFile(filepath.Join(downloadDir, "tries"))
-	if err == nil || errors.Is(err, errInvalidVideo) || readErr != nil || string(tries) != "try\n" {
-		t.Fatalf("сбой проверки: %v, попытки: %q, %v", err, tries, readErr)
+	result := &downloadResult{filePath: "edit.mp4"}
+	if err := probeVideo(t.Context(), result); err != nil || result.duration != time.Second {
+		t.Fatalf("видео с монтажом: %v, длительность %v", err, result.duration)
+	}
+}
+
+func TestProbeFailureStopsLadder(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"готовый файл", completeDownload},
+		{"ошибка склейки", `
+printf '137\n136\n140\n' > format.txt
+echo video > film.f137.mp4
+echo audio > film.f140.m4a
+echo 'ERROR: Postprocessing: Invalid data found when processing input' >&2
+exit 1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubDownloader(t, "echo try >> ../tries\n"+tc.script)
+			probe := filepath.Join(filepath.Dir(ytDlpBin()), "ffprobe")
+			if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+			tries, readErr := os.ReadFile(filepath.Join(downloadDir, "tries"))
+			if err == nil || !strings.Contains(err.Error(), "ffprobe") || readErr != nil || string(tries) != "try\n" {
+				t.Fatalf("сбой проверки: %v, попытки: %q, %v", err, tries, readErr)
+			}
+		})
 	}
 }
 

@@ -98,6 +98,24 @@ services:
             # Прерывание после записи HEAD уже не требует отката.
             deploy.PENDING.write_text(new)
             assert deploy.deploy() == 0 and not deploy.PENDING.exists() and current() == last
+
+            # Git успел обновить HEAD до таймаута, проверенный контейнер должен остаться.
+            new = commit(source, "ENV VERSION=3\n" + good)
+            run = deploy.run
+
+            def timeout_after_merge(*args, **kwargs):
+                result = run(*args, **kwargs)
+                if args[:2] == ("git", "merge"):
+                    raise subprocess.TimeoutExpired(args, 60)
+                return result
+
+            with patch.object(deploy, "run", timeout_after_merge):
+                assert deploy.deploy() == 0 and run("git", "rev-parse", "HEAD") == new
+            assert run("docker", "inspect", "-f", "{{.Image}}", current()) == run(
+                "docker", "image", "inspect", "-f", "{{.Id}}", image + ":candidate")
+            assert new[:8] in messages[-1] and not deploy.PENDING.exists()
+            last = current()
+            assert deploy.deploy() == 0 and current() == last and len(messages) == 8
             original = Path(".env").read_text()
             for value in ("-77", "0", "группа"):
                 Path(".env").write_text(f"TELEGRAM_BOT_TOKEN=test\nADMIN_CHAT_ID={value}\n")

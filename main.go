@@ -819,16 +819,21 @@ func extractFirstURL(text string) string {
 		return ""
 	}
 	raw := strings.TrimRight(text[match[0]:match[1]], ".,;:!?")
-	for _, pair := range [][2]string{{"«", "»"}, {"“", "”"}, {"„", "“"}, {"\"", "\""}, {"'", "'"}} {
-		if strings.HasSuffix(text[:match[0]], pair[0]) {
-			raw = strings.TrimSuffix(raw, pair[1])
-			break
+	extra := strings.Count(raw, ")") - strings.Count(raw, "(")
+	// Снимаем вложенные пары снаружи внутрь, сохраняя скобки в самой ссылке.
+	prefix := text[:match[0]]
+	wrappers := strings.TrimPrefix(prefix, strings.TrimRight(prefix, "(«“„\"'"))
+	quotes := map[rune]string{'«': "»", '“': "”", '„': "“", '"': "\"", '\'': "'"}
+	trimParens := func() {
+		for extra > 0 && strings.HasSuffix(raw, ")") {
+			raw = strings.TrimRight(raw[:len(raw)-1], ".,;:!?")
+			extra--
 		}
 	}
-	extra := strings.Count(raw, ")") - strings.Count(raw, "(")
-	for extra > 0 && strings.HasSuffix(raw, ")") {
-		raw = strings.TrimRight(raw[:len(raw)-1], ".,;:!?")
-		extra--
+	trimParens()
+	for _, open := range wrappers {
+		raw = strings.TrimSuffix(raw, quotes[open])
+		trimParens()
 	}
 	scheme, rest, _ := strings.Cut(raw, ":")
 	return strings.ToLower(scheme) + ":" + rest
@@ -1449,11 +1454,23 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 
+	err := probeStream(ctx, result, false)
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if ctx.Err() != nil {
+		return errors.New("ffprobe не завершил проверку видео за 30 секунд")
+	}
+	return err
+}
+
+func probeStream(ctx context.Context, result *downloadResult, ignoreEdits bool) error {
 	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-select_streams", "V:0",
+		"-ignore_editlist", strconv.FormatBool(ignoreEdits),
 		"-count_packets",
-		"-show_entries", "stream=codec_type,nb_read_packets:format=duration",
+		"-show_entries", "stream=codec_type,nb_read_packets,nb_frames:format=format_name,duration",
 		"-show_error", "-of", "json", result.filePath,
 	)
 	// При обрыве потока ffprobe может завершиться успешно и сообщить об ошибке только в stderr.
@@ -1470,12 +1487,6 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 		log.Printf("[ffprobe] программа не установлена, пропускаю проверку видео")
 		return nil
 	}
-	if parent.Err() != nil {
-		return parent.Err()
-	}
-	if ctx.Err() != nil {
-		return errors.New("ffprobe не завершил проверку видео за 30 секунд")
-	}
 	if truncated {
 		return errInvalidVideo
 	}
@@ -1491,8 +1502,12 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 		Streams []struct {
 			CodecType string `json:"codec_type"`
 			Packets   int    `json:"nb_read_packets,string"`
+			Frames    int    `json:"nb_frames,string"`
 		}
-		Format struct{ Duration string }
+		Format struct {
+			Name     string `json:"format_name"`
+			Duration string
+		}
 	}
 	if err := json.Unmarshal(output, &meta); err != nil {
 		return fmt.Errorf("ошибка разбора ffprobe: %w", err)
@@ -1502,6 +1517,13 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 	}
 	if seconds, err := strconv.ParseFloat(meta.Format.Duration, 64); result.duration == 0 && err == nil && seconds > 0 {
 		result.duration = time.Duration(seconds * float64(time.Second))
+	}
+	// При обрыве между пакетами нет ошибки. Исключаем влияние монтажа, сохраняя длительность показа.
+	if meta.Streams[0].Packets < meta.Streams[0].Frames && slices.Contains(strings.Split(meta.Format.Name, ","), "mp4") {
+		if ignoreEdits {
+			return errInvalidVideo
+		}
+		return probeStream(ctx, result, true)
 	}
 	return nil
 }
@@ -1653,6 +1675,7 @@ watch:
 }
 
 var playerRe = regexp.MustCompile(`(?i)(?:<iframe\b[^>]*?\s+src\s*=\s*|["']embedUrl["']\s*:\s*)["']([^"'<>]+)["']`)
+var escapedURLRe = regexp.MustCompile(`["'][^"'<>\s]*\\[^"'<>\s]*["']`)
 
 func vkSourceURL(oid, id string) string {
 	if !vkOwnerID.MatchString(oid) || !vkVideoID.MatchString(id) {
@@ -1671,7 +1694,8 @@ func rutubeURL(base, query string) string {
 	return base
 }
 
-const domainStart = `(?:^|[^\pL\pN_-])`
+// Домен с поддоменами должен начинать адрес, а не встречаться в пути другого сайта.
+const domainStart = `(?:^|[\s"'<>]|(?:^|[\s"'<>(=])(?i:https?:)?//)(?:[\w-]+\.)*`
 
 // sourcePatterns — известные встраиваемые плееры страниц-агрегаторов:
 // первое совпадение выигрывает, от точных «плеерных» якорей к запасным
@@ -1728,17 +1752,20 @@ func findSourceURL(body string) string {
 		}
 	}
 
-	for _, text := range variants {
+	for i, text := range variants {
+		if strings.Contains(text, `\`) {
+			text = escapedURLRe.ReplaceAllStringFunc(text, func(quoted string) string {
+				var decoded string
+				if json.Unmarshal([]byte(`"`+quoted[1:len(quoted)-1]+`"`), &decoded) == nil {
+					return quoted[:1] + decoded + quoted[len(quoted)-1:]
+				}
+				return quoted
+			})
+			variants[i] = text
+		}
 		for _, player := range playerRe.FindAllStringSubmatch(text, -1) {
 			// В прямой ссылке %26 и %2B могут быть частью значения параметра.
-			raw := player[1]
-			if strings.Contains(raw, `\`) {
-				var decoded string
-				if json.Unmarshal([]byte(`"`+raw+`"`), &decoded) == nil {
-					raw = decoded
-				}
-			}
-			raw = html.UnescapeString(raw)
+			raw := html.UnescapeString(player[1])
 			if src := sourceURL(raw); src != "" {
 				return src
 			}
@@ -2128,8 +2155,16 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 					videoFits := videoPath != ""
 					if videoFits && mergeFailed {
 						// Ошибку склейки мог вызвать повреждённый звук.
-						_, lookupErr := exec.LookPath("ffprobe")
-						videoFits = lookupErr == nil && probeVideo(ctx, &downloadResult{filePath: videoPath}) == nil
+						if _, lookupErr := exec.LookPath("ffprobe"); lookupErr != nil {
+							lastErr = fmt.Errorf("не удалось найти ffprobe: %w", lookupErr)
+							break
+						}
+						probeErr := probeVideo(ctx, &downloadResult{filePath: videoPath})
+						if probeErr != nil && !errors.Is(probeErr, errInvalidVideo) {
+							lastErr = probeErr
+							break
+						}
+						videoFits = probeErr == nil
 						audioFits = false
 					}
 					if videoFits && !audioFits {
