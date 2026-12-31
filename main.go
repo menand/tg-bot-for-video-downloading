@@ -53,7 +53,7 @@ var (
 	instagramPostPath = regexp.MustCompile(`^/(p|reel|tv)/[A-Za-z0-9_-]+/?$`)
 	vkOwnerID         = regexp.MustCompile(`^-?[1-9][0-9]*$`)
 	vkVideoID         = regexp.MustCompile(`^[1-9][0-9]*$`)
-	formatIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
+	formatIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.:@-]{1,128}$`)
 	// страница-агрегатор Яндекс.Видео: сам yt-dlp её не разбирает (его
 	// экстрактор отстал от вёрстки) — источник достаём со страницы сами
 	yandexVideoRe = regexp.MustCompile(`^https?://(?:www\.)?yandex\.\w{2,3}(?:\.(?:am|ge|il|tr))?/video/(?:touch/)?(?:preview|watch)`)
@@ -70,7 +70,8 @@ var (
 	perChatMu     sync.Mutex
 	perChatActive = map[int64]struct{}{}
 	chatPauses    = map[int64]time.Time{}
-	busyReplies   = map[int64]time.Time{}
+	timedPauses   = map[int64]time.Time{}
+	busyReplies   = map[int64]struct{}{}
 
 	allowedUserIDs map[int64]struct{} // пусто — скачивание доступно всем
 )
@@ -333,7 +334,7 @@ func acquireChatSlot(chatID int64) (acquired, paused bool) {
 	if _, ok := chatPauses[chatID]; ok {
 		return false, true
 	}
-	if time.Now().Before(busyReplies[chatID]) {
+	if time.Now().Before(timedPauses[chatID]) {
 		return false, true
 	}
 	if _, ok := perChatActive[chatID]; ok {
@@ -359,34 +360,44 @@ func releaseChatSlot(chatID int64) {
 	perChatMu.Unlock()
 }
 
-// Одно предупреждение на чат. Пауза принадлежит предупреждению и переживает завершение скачивания.
+// Ответ на фоновый запрос может прийти уже во время следующего скачивания.
+func pauseChatFor(chatID int64, wait time.Duration) {
+	until := time.Now().Add(wait)
+	perChatMu.Lock()
+	defer perChatMu.Unlock()
+	if !until.After(timedPauses[chatID]) {
+		return
+	}
+	timedPauses[chatID] = until
+	time.AfterFunc(wait, func() {
+		perChatMu.Lock()
+		defer perChatMu.Unlock()
+		if timedPauses[chatID] == until {
+			delete(timedPauses, chatID)
+		}
+	})
+}
+
 func sendBusy(ctx context.Context, b *bot.Bot, chatID int64, text string) {
 	perChatMu.Lock()
 	_, sending := busyReplies[chatID]
 	_, paused := chatPauses[chatID]
-	if sending || paused {
+	if sending || paused || time.Now().Before(timedPauses[chatID]) {
 		perChatMu.Unlock()
 		return
 	}
-	busyReplies[chatID] = time.Time{}
+	busyReplies[chatID] = struct{}{}
 	perChatMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	_, err := b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: text})
-	clearBusy := func() {
-		perChatMu.Lock()
-		delete(busyReplies, chatID)
-		perChatMu.Unlock()
-	}
 	if wait := floodDelay(err); wait > 0 {
-		perChatMu.Lock()
-		busyReplies[chatID] = time.Now().Add(wait)
-		perChatMu.Unlock()
-		time.AfterFunc(wait, clearBusy)
-	} else {
-		clearBusy()
+		pauseChatFor(chatID, wait)
 	}
+	perChatMu.Lock()
+	delete(busyReplies, chatID)
+	perChatMu.Unlock()
 }
 
 func removeDownloadDir(dir string) {
@@ -886,10 +897,16 @@ func limitText(s string, limit int) string {
 func sendTextWithRetry(ctx context.Context, b *bot.Bot, chatID int64, text string) error {
 	text = limitText(text, maxMessageLen)
 	err := retryOnTransient(ctx, 3, func() error {
+		if err := waitForChat(ctx, chatID); err != nil {
+			return err
+		}
 		_, e := b.SendMessage(ctx, &bot.SendMessageParams{
 			ChatID: chatID,
 			Text:   text,
 		})
+		if wait := floodDelay(e); wait > 0 {
+			pauseChatFor(chatID, wait)
+		}
 		return e
 	})
 	if err != nil {
@@ -952,10 +969,24 @@ func chatPauseUntil(chatID int64) time.Time {
 	perChatMu.Lock()
 	defer perChatMu.Unlock()
 	until := chatPauses[chatID]
-	if busy := busyReplies[chatID]; busy.After(until) {
-		return busy
+	if timed := timedPauses[chatID]; timed.After(until) {
+		return timed
 	}
 	return until
+}
+
+func waitForChat(ctx context.Context, chatID int64) error {
+	for {
+		wait := time.Until(chatPauseUntil(chatID))
+		if wait <= 0 {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 func waitForSend(ctx context.Context, until time.Time) error {
@@ -1005,12 +1036,13 @@ func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string
 		}
 		defer f.Close()
 		file := &models.InputFileUpload{Filename: filename, Data: f}
+		var sent *models.Message
 		if asDocument {
-			_, err = b.SendDocument(ctx, &bot.SendDocumentParams{
+			sent, err = b.SendDocument(ctx, &bot.SendDocumentParams{
 				ChatID: chatID, Document: file, Caption: caption,
 			})
 		} else {
-			_, err = b.SendVideo(ctx, &bot.SendVideoParams{
+			sent, err = b.SendVideo(ctx, &bot.SendVideoParams{
 				ChatID:            chatID,
 				Video:             file,
 				Caption:           caption,
@@ -1019,6 +1051,9 @@ func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string
 				Height:            result.height,
 				SupportsStreaming: true,
 			})
+		}
+		if err == nil && (sent == nil || sent.ID <= 0) {
+			return errDeliveryUnknown
 		}
 		if wait := floodDelay(err); wait > 0 {
 			setChatPause(chatID, time.Now().Add(wait))
@@ -1062,17 +1097,22 @@ func floodDelay(err error) time.Duration {
 func notifyAfterFlood(ctx context.Context, b *bot.Bot, chatID int64, status *models.Message, text string) {
 	text = limitText(text, maxMessageLen)
 	send := func() error {
-		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
 		if status != nil {
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
 			_, err := b.EditMessageText(attempt, &bot.EditMessageTextParams{
 				ChatID: chatID, MessageID: status.ID, Text: text,
 			})
+			cancel()
 			if err == nil || floodDelay(err) > 0 {
 				return err
 			}
 			status = nil
+			if err := waitForChat(ctx, chatID); err != nil {
+				return err
+			}
 		}
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 		_, err := b.SendMessage(attempt, &bot.SendMessageParams{ChatID: chatID, Text: text})
 		return err
 	}
@@ -1080,18 +1120,7 @@ func notifyAfterFlood(ctx context.Context, b *bot.Bot, chatID int64, status *mod
 	// После последнего 429 выдерживаем паузу, даже если больше не отправляем.
 	const maxAttempts = 3
 	for attempt := 1; ; attempt++ {
-		for {
-			wait := time.Until(chatPauseUntil(chatID))
-			if wait <= 0 {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-		}
-		if attempt > maxAttempts || ctx.Err() != nil {
+		if waitForChat(ctx, chatID) != nil || attempt > maxAttempts {
 			return
 		}
 		err := send()
@@ -1126,8 +1155,11 @@ func deleteStatus(ctx context.Context, b *bot.Bot, chatID int64, messageID int) 
 		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		_, err := b.DeleteMessage(timeout, &bot.DeleteMessageParams{ChatID: chatID, MessageID: messageID})
-		if wait := floodDelay(err); retry && wait > 0 {
-			time.AfterFunc(wait, func() { remove(false) })
+		if wait := floodDelay(err); wait > 0 {
+			pauseChatFor(chatID, wait)
+			if retry {
+				time.AfterFunc(wait, func() { remove(false) })
+			}
 		}
 	}
 	remove(true)
@@ -1227,16 +1259,6 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 			setChatPause(chatID, resumeAt)
 		}
 	}
-	// Пока yt-dlp работает, пауза Telegram может истечь сама.
-	readyToSend := func() bool {
-		checkChatPause()
-		if waitForSend(ctx, resumeAt) != nil {
-			return false
-		}
-		resumeAt = time.Time{}
-		return true
-	}
-
 	// Медленный Telegram не должен останавливать чтение stdout и stderr загрузчика.
 	progress := make(chan string, 1)
 	var edits sync.WaitGroup
@@ -1277,11 +1299,18 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 	reportFailure := func(text, reason string) {
 		notification = downloadFailNotifyText(requester, url, reason)
 		failureText = text
-		if !readyToSend() {
+		checkChatPause()
+		if time.Now().Before(resumeAt) {
 			return
 		}
-		if wait := floodDelay(sendTextWithRetry(ctx, b, chatID, text)); wait > 0 {
+		resumeAt = time.Time{}
+		_, err := b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: limitText(text, maxMessageLen)})
+		if wait := floodDelay(err); wait > 0 {
 			resumeAt = time.Now().Add(wait)
+		} else if isTransientErr(err) {
+			resumeAt = time.Now().Add(time.Second)
+		} else if err != nil {
+			log.Printf("[send] не удалось сообщить об ошибке (chatID=%d): %v", chatID, err)
 		}
 	}
 
@@ -1341,9 +1370,10 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 	caption = truncateUTF8(caption, maxCaptionLen)
 
 	setStatus("Отправляю видео…")
-	if !readyToSend() {
+	if waitForSend(ctx, resumeAt) != nil {
 		return
 	}
+	resumeAt = time.Time{}
 	err = sendVideoFile(ctx, b, chatID, caption, result)
 	if err != nil {
 		log.Printf("[send] отправка не удалась: url=%s err=%v", url, err)
@@ -2019,10 +2049,10 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 					break
 				}
 				audio = strings.TrimSpace(audio)
-				if errors.Is(err, errVideoTooLarge) && formatIDPattern.MatchString(audio) && shouldRetryAudio(dir, id, audio) {
+				if errors.Is(err, errVideoTooLarge) && audio != "" && shouldRetryAudio(dir, id, audio) {
 					id = audio
 					// Один дополнительный повтор не вытесняет следующее качество.
-					if !audioRetried {
+					if !audioRetried && formatIDPattern.MatchString(audio) {
 						sortKeys = slices.Insert(sortKeys, i+1, sortKey)
 						audioRetried = true
 					}

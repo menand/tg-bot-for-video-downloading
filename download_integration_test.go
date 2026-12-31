@@ -185,7 +185,7 @@ func TestSplitFormatLadder(t *testing.T) {
 </Period></MPD>`
 	useTempDownloadDir(t)
 	const bigVideo = `<Representation id="large" width="640" height="360" bandwidth="600000"><BaseURL>large.mp4</BaseURL></Representation>`
-	const bigAudio = `<Representation id="high" bandwidth="192000"><BaseURL>large.mp4</BaseURL></Representation>`
+	const bigAudio = `<Representation id="audio@192" bandwidth="192000"><BaseURL>large.mp4</BaseURL></Representation>`
 	for _, tc := range []struct {
 		name, video, audio   string
 		wantVideo, wantAudio int32

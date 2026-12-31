@@ -636,6 +636,7 @@ func TestDownloadAndSend(t *testing.T) {
 	}{
 		{"успех", "", "sendVideo", 0},
 		{"формат", `{"ok":false,"error_code":400,"description":"Bad Request: VIDEO_CONTENT_TYPE_INVALID"}`, "sendVideo,sendDocument", 0},
+		{"документ без подтверждения", `{"ok":false,"error_code":400,"description":"invalid video"}`, "sendVideo,sendDocument", 1},
 		{"чат", `{"ok":false,"error_code":400,"description":"chat not found"}`, "sendVideo", 1},
 		{"запрещено", `{"ok":false,"error_code":403,"description":"Forbidden"}`, "sendVideo", 1},
 		{"авторизация", `{"ok":false,"error_code":401,"description":"Unauthorized"}`, "sendVideo", 1},
@@ -652,6 +653,9 @@ func TestDownloadAndSend(t *testing.T) {
 					files = append(files, method)
 					if method == "sendVideo" {
 						return tc.reply
+					}
+					if tc.failed != 0 {
+						return `{"ok":true,"result":null}`
 					}
 				case "editMessageText":
 					deadline, ok := r.Context().Deadline()
@@ -943,10 +947,7 @@ func TestDeleteStatusAfterFlood(t *testing.T) {
 		calls := make(chan time.Duration, 3)
 		b := testBot(t, func(r *http.Request) string {
 			calls <- time.Since(start)
-			if time.Since(start) == 0 {
-				return `{"ok":false,"error_code":429,"parameters":{"retry_after":7}}`
-			}
-			return `{"ok":true,"result":true}`
+			return `{"ok":false,"error_code":429,"parameters":{"retry_after":7}}`
 		})
 		deleteStatus(t.Context(), b, chatID, 12)
 		if len(calls) != 1 || time.Since(start) != 0 {
@@ -954,12 +955,91 @@ func TestDeleteStatusAfterFlood(t *testing.T) {
 		}
 		// Пока удаление ждёт повторной попытки, пришло более долгое ограничение.
 		time.Sleep(time.Second)
+		if ok, paused := acquireChatSlot(chatID); ok || !paused {
+			releaseChatSlot(chatID)
+			t.Fatal("принята ссылка во время паузы удаления")
+		}
 		setChatPause(chatID, start.Add(10*time.Second))
 		defer setChatPause(chatID, time.Time{})
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		if len(calls) != 2 || <-calls != 0 || <-calls != 10*time.Second {
 			t.Fatal("не соблюдена пауза перед удалением статуса")
+		}
+		setChatPause(chatID, time.Time{})
+		if time.Until(chatPauseUntil(chatID)) != 6*time.Second {
+			t.Fatal("потеряна пауза после повторного удаления")
+		}
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if len(calls) != 0 || !chatPauseUntil(chatID).IsZero() {
+			t.Fatal("лишнее удаление или не снята пауза")
+		}
+	})
+}
+
+func TestTextRetryAfterExtendedPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chatID = 84
+		start := time.Now()
+		calls := 0
+		b := testBot(t, func(r *http.Request) string {
+			calls++
+			if calls == 1 {
+				time.AfterFunc(time.Second, func() { pauseChatFor(chatID, 5*time.Second) })
+				return `{"ok":false,"error_code":429,"parameters":{"retry_after":3}}`
+			}
+			return ""
+		})
+		err := sendTextWithRetry(t.Context(), b, chatID, "тест")
+		if err != nil || calls != 2 || time.Since(start) != 6*time.Second {
+			t.Fatalf("попыток %d, прошло %v, ошибка %v", calls, time.Since(start), err)
+		}
+		synctest.Wait()
+	})
+}
+
+func TestFailureNoticeDuringFlood(t *testing.T) {
+	stubDownloader(t, "echo 'ERROR: private video' >&2; exit 1")
+	attempts, errs := statsAttempts, statsErrors
+	t.Cleanup(func() { statsAttempts, statsErrors = attempts, errs })
+	synctest.Test(t, func(t *testing.T) {
+		const chatID = 83
+		start := time.Now()
+		var notices []time.Duration
+		started := make(chan struct{})
+		b := testBot(t, func(r *http.Request) string {
+			if filepath.Base(r.URL.Path) == "deleteMessage" {
+				if time.Since(start) != 0 {
+					return `{"ok":true,"result":true}`
+				}
+				close(started)
+				time.Sleep(time.Second)
+				return `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`
+			}
+			if strings.Contains(r.FormValue("text"), "private video") {
+				notices = append(notices, time.Since(start))
+				if len(notices) == 1 {
+					return `{"ok":false,"error_code":429,"parameters":{"retry_after":60}}`
+				}
+			}
+			return ""
+		})
+		// Удаление прежнего статуса началось до первого ограничения.
+		go deleteStatus(t.Context(), b, chatID, 10)
+		<-started
+		handleVideoURL(t.Context(), b, chatID, chatID, "тест", "https://8.8.8.8/video")
+		if time.Since(start) != 0 || len(downloadSem) != 0 {
+			t.Error("обработчик ждал повторного уведомления")
+		}
+		if ok, paused := acquireChatSlot(chatID); ok || !paused {
+			releaseChatSlot(chatID)
+			t.Error("чат не защищён на время повтора уведомления")
+		}
+		time.Sleep(92 * time.Second)
+		synctest.Wait()
+		if len(notices) != 2 || notices[0] != 0 || notices[1] != 91*time.Second {
+			t.Fatalf("время уведомлений: %v", notices)
 		}
 	})
 }
@@ -1182,6 +1262,22 @@ case "$args" in
     exit 1;;
  *'-f bv[format_id!="140"][vcodec'*res:720*) ;;
  *) echo 'ERROR: Requested format is not available'; exit 1;;
+esac
+`+completeDownload)
+	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnsupportedAudioIDKeepsVideo(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+ *res:720*)
+    printf '137\n136\naudio!high\n' > format.txt
+    echo video > film.f137.mp4
+    echo '[download] File is larger than max-filesize'
+    exit 0;;
+ *'format_id!='*) echo 'ERROR: исключён неверный формат'; exit 1;;
 esac
 `+completeDownload)
 	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
@@ -1561,6 +1657,8 @@ func TestUploadRetry(t *testing.T) {
 		{"обрыв тела ответа", nil, iotest.ErrReader(io.ErrUnexpectedEOF), 1},
 		{"оборванный JSON", nil, strings.NewReader(`{"ok":true,"result":`), 1},
 		{"неверный тип результата", nil, strings.NewReader(`{"ok":true,"result":true}`), 1},
+		{"пустой результат", nil, strings.NewReader(`{"ok":true,"result":null}`), 1},
+		{"нет ID сообщения", nil, strings.NewReader(`{"ok":true,"result":{}}`), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
