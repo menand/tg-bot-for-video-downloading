@@ -71,10 +71,10 @@ def start(spec, tag):
     raise RuntimeError("бот не подтвердил запуск за 150 секунд")
 
 
-def rollback(old):
+def rollback(old, reason):
     start(Path("docker-compose.yml").read_bytes(), "rollback")
     PENDING.unlink()
-    notify(f"↩️ Видеобот. Выполнен откат на {old[:8]}, запуск проверен.")
+    notify(f"↩️ Видеобот. {reason}. Выполнен откат на {old[:8]}, запуск проверен.")
 
 
 def deploy():
@@ -87,7 +87,7 @@ def deploy():
         if PENDING.exists():
             if PENDING.read_text() != old:
                 stage = "откат после прерванного обновления"
-                rollback(old)
+                rollback(old, "Предыдущее обновление прервано")
                 return 1
             PENDING.unlink()
 
@@ -116,12 +116,15 @@ def deploy():
         try:
             start(spec, "candidate")
             # Fast-forward именно на проверенный SHA, даже если на GitHub уже есть новый пуш.
+            stage = f"слияние {new[:8]}"
             run("git", "merge", "--ff-only", "--no-overwrite-ignore", new)
         except Exception as err:
             print(err, file=sys.stderr)
-            notify(f"❌ Видеобот. Не удалось завершить {stage}. Возвращаю {old[:8]}.")
-            stage = f"откат на {old[:8]}. Требуется ручная проверка"
-            rollback(old)
+            reason = f"Не удалось завершить {stage}"
+            if isinstance(err, RuntimeError):
+                reason += f" ({err})"
+            stage = f"откат на {old[:8]} после ошибки на этапе «{stage}». Требуется ручная проверка"
+            rollback(old, reason)
             return 1
         PENDING.unlink()
         notify(f"✅ Видеобот обновлён {old[:8]} → {new[:8]}. Тесты и запуск прошли успешно.")

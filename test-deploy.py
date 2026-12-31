@@ -32,7 +32,7 @@ services:
 """)
     good = 'CMD ["sh", "-c", "echo 2026/12/31 12:00:00.000000 Бот запущен \'(admin=42)\' getUpdates OK; exec sleep 300"]\n'
     old = commit(source, good.replace(" getUpdates OK", ""))
-    project = "video-test-" + root.name.lower()
+    project = "video-test-" + root.name.lower().replace("_", "-")
     deploy.run("git", "clone", "-q", str(source), project)
     os.chdir(project)
     Path(".env").write_text("TELEGRAM_BOT_TOKEN=test\nADMIN_CHAT_ID=42\n")
@@ -61,11 +61,26 @@ services:
             commit(source, 'CMD ["false"]\n')
             assert deploy.deploy() == 1 and current() and current() != first
             assert deploy.run("git", "rev-parse", "HEAD") == old and "откат" in messages[-1]
+            assert len(messages) == 2 and "запуск" in messages[-1]
             # Конфликт после готовности должен вызвать откат даже при быстром росте журнала.
             conflict = "sleep 3; echo 2026/12/31 12:00:03.000000 [poll] Telegram отклонил getUpdates: conflict; seq 1 300; "
             commit(source, good.replace("exec sleep", conflict + "exec sleep"))
             assert deploy.deploy() == 1 and deploy.run("git", "rev-parse", "HEAD") == old
-            assert "откат" in messages[-1] and current()
+            assert len(messages) == 3 and "откат" in messages[-1] and "Telegram" in messages[-1] and current()
+            # Контейнер заменён, но обновить HEAD не успели. Первая попытка отката не удалась.
+            pending = deploy.run("git", "-C", str(source), "rev-parse", "HEAD")
+            deploy.PENDING.write_text(pending)
+            deploy.run("docker", "tag", image + ":candidate", image)
+            deploy.run(*compose, "up", "-d", "--no-build", "--force-recreate", "bot")
+            before = current()
+            with patch.object(deploy, "start", side_effect=RuntimeError("сбой запуска")):
+                assert deploy.deploy() == 1 and deploy.PENDING.read_text() == pending
+            assert before and current() == before
+            assert deploy.deploy() == 1 and not deploy.PENDING.exists()
+            assert current() and current() != before and deploy.run("git", "rev-parse", "HEAD") == old
+            assert deploy.run("docker", "inspect", "-f", "{{.Image}}", current()) == deploy.run(
+                "docker", "image", "inspect", "-f", "{{.Id}}", image + ":rollback")
+            assert "прервано" in messages[-1] and "откат" in messages[-1]
             new = commit(source, "ENV VERSION=2\n" + good.replace("exec sleep", "seq 1 300; exec sleep"))
             assert deploy.deploy() == 0 and deploy.run("git", "rev-parse", "HEAD") == new
             assert new[:8] in messages[-1] and not deploy.PENDING.exists()

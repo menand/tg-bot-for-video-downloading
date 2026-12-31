@@ -30,6 +30,9 @@ func TestInstagramLoginRetryURL(t *testing.T) {
 	}{
 		{"ссылка с телефона", "https://instagram.com/reel/abc/?igsh=xyz", emptyMedia, want},
 		{"требуется вход", want, "[Instagram] abc: login required", want},
+		{"страница входа", want, "[Instagram] abc: The webpage request was redirected to the login page. You have exceeded the rate-limit for accessing posts anonymously", want},
+		{"только подписчики", want, "[Instagram] abc: This content is only available for registered users who follow this account", want},
+		{"доступ ограничен", want, "[Instagram] abc: Restricted Video. Use --cookies for the authentication", want},
 		{"чужой домен", "https://instagram.com.example.org/reel/abc/", emptyMedia, ""},
 		{"другой порт", "https://instagram.com:8443/reel/abc/", emptyMedia, ""},
 		{"учётные данные в ссылке", "https://name@instagram.com/reel/abc/", emptyMedia, ""},
@@ -396,6 +399,21 @@ func TestFindSourceURL(t *testing.T) {
 			"https://vkvideo.ru/video12_34",
 		},
 		{
+			"плеер Rutube важнее рекомендации VK",
+			`<iframe src="https://rutube.ru/play/embed/97be0239be50dea37db4b9411b494474/?r=a"></iframe><a href="https://vk.com/video-1_2">Ещё</a>`,
+			"https://rutube.ru/video/97be0239be50dea37db4b9411b494474/",
+		},
+		{
+			"числовой идентификатор плеера Rutube",
+			`<iframe src="//rutube.ru/play/embed/123456"></iframe><a href="https://vk.com/video-1_2">Ещё</a>`,
+			"https://rutube.ru/play/embed/123456",
+		},
+		{
+			"плеер Одноклассников важнее рекомендации VK",
+			`<iframe src="//ok.ru/videoembed/123456"></iframe><a href="https://vk.com/video-1_2">Ещё</a>`,
+			"https://ok.ru/video/123456",
+		},
+		{
 			"плеер YouTube важнее рекомендации VK",
 			`<a href="https://vk.com/video-1_2">Ещё</a><iframe src="https://youtube.com/embed/abcdefghijk"></iframe>`,
 			"https://www.youtube.com/watch?v=abcdefghijk",
@@ -475,8 +493,9 @@ func TestCleanupOrphans(t *testing.T) {
 	stale := filepath.Join(downloadDir, "tg-video-123")
 	active := filepath.Join(downloadDir, "tg-video-456")
 	foreign := filepath.Join(downloadDir, "other")
+	similar := filepath.Join(downloadDir, "tg-video-notes")
 	file := filepath.Join(downloadDir, "tg-video-notes.txt")
-	for _, dir := range []string{stale, active, foreign} {
+	for _, dir := range []string{stale, active, foreign, similar} {
 		if err := os.Mkdir(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -485,7 +504,7 @@ func TestCleanupOrphans(t *testing.T) {
 		t.Fatal(err)
 	}
 	past := time.Now().Add(-48 * time.Hour)
-	for _, path := range []string{stale, foreign, file} {
+	for _, path := range []string{stale, foreign, similar, file} {
 		if err := os.Chtimes(path, past, past); err != nil {
 			t.Fatal(err)
 		}
@@ -496,7 +515,7 @@ func TestCleanupOrphans(t *testing.T) {
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatal("устаревший каталог остался")
 	}
-	for _, path := range []string{active, foreign, file} {
+	for _, path := range []string{active, foreign, similar, file} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatal(err)
 		}
@@ -534,13 +553,13 @@ func TestRetryTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		n := 0
-		err := retryOnTransient(t.Context(), 3, func() error { n++; return errors.New("connection reset") })
+		err := retryOnTransient(t.Context(), 3, isTransientErr, func() error { n++; return errors.New("connection reset") })
 		if err == nil || n != 3 || time.Since(start) != 3*time.Second {
 			t.Fatalf("попыток %d, прошло %v, ошибка %v", n, time.Since(start), err)
 		}
 		start = time.Now()
 		n = 0
-		err = retryOnTransient(t.Context(), 2, func() error {
+		err = retryOnTransient(t.Context(), 2, retryUpload, func() error {
 			n++
 			if n == 1 {
 				return &bot.TooManyRequestsError{RetryAfter: 7}
@@ -578,7 +597,7 @@ cd "$(dirname "$3")"
 	t.Setenv("YT_DLP_BIN", bin)
 	probe := filepath.Join(filepath.Dir(bin), "ffprobe")
 	if err := os.WriteFile(probe, []byte(`#!/bin/sh
-echo '{"streams":[{"codec_type":"video"}]}'
+echo '{"streams":[{"codec_type":"video","nb_read_packets":"1"}]}'
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -853,6 +872,55 @@ func TestHandlerLimit(t *testing.T) {
 	})
 }
 
+func deliverOwnerNotice(t *testing.T, b *bot.Bot) {
+	t.Helper()
+	select {
+	case text := <-ownerNotices:
+		if err := sendTextWithRetry(t.Context(), b, adminChatID, text); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("нет уведомления владельцу")
+	}
+}
+
+func TestOwnerQueue(t *testing.T) {
+	admin := adminChatID
+	adminChatID = 42
+	defer func() { adminChatID = admin }()
+	synctest.Test(t, func(t *testing.T) {
+		previous := ownerNotices
+		ownerNotices = make(chan string, 2)
+		defer func() { ownerNotices = previous }()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() { cancel(); synctest.Wait() }()
+		start := time.Now()
+		var calls []string
+		b := testBot(t, func(r *http.Request) string {
+			calls = append(calls, time.Since(start).String()+"/"+r.FormValue("text"))
+			if len(calls) == 1 {
+				return `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`
+			}
+			return ""
+		})
+		pauseChatFor(42, 30*time.Second)
+		notifyOwner(42, "свой запрос")
+		notifyOwner(11, "один")
+		notifyOwner(12, "два")
+		notifyOwner(13, "сверх лимита")
+		go sendOwnerNotices(ctx, b)
+		synctest.Wait()
+		if time.Since(start) != 0 {
+			t.Fatal("обработчик ждал завершения паузы")
+		}
+		time.Sleep(121 * time.Second)
+		synctest.Wait()
+		if strings.Join(calls, ",") != "30s/один,2m0s/один,2m0s/два" {
+			t.Fatal(calls)
+		}
+	})
+}
+
 func TestForbiddenBeforeDownload(t *testing.T) {
 	admin := adminChatID
 	adminChatID = 42
@@ -872,6 +940,7 @@ func TestForbiddenBeforeDownload(t *testing.T) {
 			return fmt.Sprintf(`{"ok":false,"error_code":%d,"parameters":{"retry_after":90}}`, code)
 		})
 		handleVideoURL(t.Context(), b, 11, 11, "тест", "https://8.8.8.8/video")
+		deliverOwnerNotice(t, b)
 		if !strings.Contains(notice, "https://8.8.8.8/video") || !strings.Contains(notice, "Telegram") {
 			t.Fatalf("%d: нет уведомления владельцу: %q", code, notice)
 		}
@@ -892,6 +961,11 @@ func TestSlowOwnerNotification(t *testing.T) {
 		method := filepath.Base(r.URL.Path)
 		maxWait := 10 * time.Second
 		switch {
+		case method == "sendMessage" && r.FormValue("chat_id") == "11":
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > maxWait {
+				t.Error("нет короткого таймаута у первого статуса")
+			}
+			return ""
 		case method == "deleteMessage":
 			maxWait = 5 * time.Second
 		case method == "sendMessage" && r.FormValue("chat_id") == "42":
@@ -912,6 +986,7 @@ func TestSlowOwnerNotification(t *testing.T) {
 		return ""
 	})
 	handleVideoURL(t.Context(), b, 11, 11, "тест", "https://8.8.8.8/video")
+	deliverOwnerNotice(t, b)
 	if strings.Join(calls, ",") != "deleteMessage,sendMessage" {
 		t.Fatal(calls)
 	}
@@ -927,6 +1002,9 @@ func TestOwnerNotifiedAfterUserFlood(t *testing.T) {
 		chat := r.FormValue("chat_id")
 		calls = append(calls, filepath.Base(r.URL.Path)+"/"+chat)
 		if chat == "11" && len(calls) == 2 {
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+				t.Error("нет короткого таймаута у сообщения об ошибке")
+			}
 			return `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`
 		}
 		if chat == "42" && !strings.Contains(r.FormValue("text"), "private video") {
@@ -935,6 +1013,7 @@ func TestOwnerNotifiedAfterUserFlood(t *testing.T) {
 		return ""
 	})
 	handleVideoURL(t.Context(), b, 11, 11, "Иван", "https://8.8.8.8/video")
+	deliverOwnerNotice(t, b)
 	if strings.Join(calls, ",") != "sendMessage/11,sendMessage/11,sendMessage/42" {
 		t.Fatalf("вызовы Telegram: %v", calls)
 	}
@@ -996,6 +1075,33 @@ func TestTextRetryAfterExtendedPause(t *testing.T) {
 			t.Fatalf("попыток %d, прошло %v, ошибка %v", calls, time.Since(start), err)
 		}
 		synctest.Wait()
+	})
+}
+
+func TestCommandFlood(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chat = 85
+		calls := 0
+		b := testBot(t, func(r *http.Request) string {
+			calls++
+			if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+				t.Error("нет короткого таймаута ответа на команду")
+			}
+			return `{"ok":false,"error_code":429,"parameters":{"retry_after":30}}`
+		})
+		update := &models.Update{Message: &models.Message{Chat: models.Chat{ID: chat}}}
+		helpCmd(t.Context(), b, update)
+		startCmd(t.Context(), b, update)
+		if got, paused := acquireChatSlot(chat); got || !paused || calls != 1 {
+			releaseChatSlot(chat)
+			t.Fatalf("пауза %v, вызовов %d", paused, calls)
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if got, _ := acquireChatSlot(chat); !got {
+			t.Fatal("чат остался заблокирован")
+		}
+		releaseChatSlot(chat)
 	})
 }
 
@@ -1269,6 +1375,38 @@ esac
 	}
 }
 
+func TestOversizedMerge(t *testing.T) {
+	for _, otherAudio := range []bool{true, false} {
+		t.Run(fmt.Sprint(otherAudio), func(t *testing.T) {
+			t.Setenv("OTHER_AUDIO", fmt.Sprint(otherAudio))
+			stubDownloader(t, `
+case "$args" in
+ *'ba[format_id!="140"]'*res:720*)
+    echo retry >> ../tries
+    if [ "$OTHER_AUDIO" = false ]; then
+        echo 'ERROR: Requested format is not available'; exit 1
+    fi;;
+ *res:720*)
+    printf '137\n136\n140\n' > format.txt
+    echo video > film.f137.mp4
+    echo audio > film.f140.m4a
+    dd if=/dev/zero of=film.mp4 bs=1 count=1 seek=52428800 2>/dev/null
+    printf '{"filepath":"%s/film.mp4"}' "$PWD" > result.json
+    exit 0;;
+ *'format_id!="140"'*) exit 1;;
+ *'bv[format_id!="137"]'*res:480*) [ "$OTHER_AUDIO" = false ];;
+ *) exit 1;;
+esac
+`+completeDownload)
+			_, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+			tries, readErr := os.ReadFile(filepath.Join(downloadDir, "tries"))
+			if err != nil || readErr != nil || string(tries) != "retry\n" {
+				t.Fatalf("ошибка %v, повторы %q, чтение %v", err, tries, readErr)
+			}
+		})
+	}
+}
+
 func TestUnsupportedAudioIDKeepsVideo(t *testing.T) {
 	stubDownloader(t, `
 case "$args" in
@@ -1402,6 +1540,7 @@ func TestLongFloodNotification(t *testing.T) {
 				for range 4 {
 					handleVideoURL(t.Context(), b, 11, 11, "Иван", "https://8.8.8.8/video")
 				}
+				deliverOwnerNotice(t, b)
 				if starts != 1 || owner != 1 || len(user) != 0 || len(downloadSem) != 0 {
 					t.Fatalf("владелец %d, пользователь %d, слоты %d", owner, len(user), len(downloadSem))
 				}
@@ -1499,7 +1638,9 @@ func TestProbeVideo(t *testing.T) {
 		valid   bool
 	}{
 		{`[]`, false},
-		{`[{"codec_type":"video"}]`, true},
+		{`[{"codec_type":"video"}]`, false},
+		{`[{"codec_type":"video","nb_read_packets":"0"}]`, false},
+		{`[{"codec_type":"video","nb_read_packets":"1"}]`, true},
 	} {
 		script := fmt.Sprintf("#!/bin/sh\necho '{\"streams\":%s,\"format\":{\"duration\":\"2.5\"}}'\n", tc.streams)
 		if err := os.WriteFile(filepath.Join(dir, "ffprobe"), []byte(script), 0700); err != nil {
@@ -1659,6 +1800,9 @@ func TestUploadRetry(t *testing.T) {
 		{"неверный тип результата", nil, strings.NewReader(`{"ok":true,"result":true}`), 1},
 		{"пустой результат", nil, strings.NewReader(`{"ok":true,"result":null}`), 1},
 		{"нет ID сообщения", nil, strings.NewReader(`{"ok":true,"result":{}}`), 1},
+		{"нет ответа API", nil, strings.NewReader(`{}`), 1},
+		{"неполная ошибка", nil, strings.NewReader(`{"description":"Gateway Timeout"}`), 1},
+		{"таймаут шлюза", nil, strings.NewReader(`{"ok":false,"error_code":504,"description":"Gateway Timeout"}`), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

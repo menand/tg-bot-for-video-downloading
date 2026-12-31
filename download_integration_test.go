@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -91,6 +92,30 @@ func TestInvalidVideo(t *testing.T) {
 	r, err := downloadVideoFormats(t.Context(), s.URL+"/small.mp4", nil, "")
 	if r != nil || !errors.Is(err, errInvalidVideo) {
 		t.Fatalf("повреждённое видео: %+v %v", r, err)
+	}
+}
+
+func TestVideoWithoutPackets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.mp4")
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+		"color=size=128x72:duration=1", "-c:v", "libx264", "-movflags", "+faststart", path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("создание видео: %v %s", err, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Оставляем заголовок с видеодорожкой и длительностью, но без самих пакетов.
+	offset := bytes.Index(data, []byte("mdat"))
+	if offset < 0 {
+		t.Fatal("в MP4 нет блока mdat")
+	}
+	if err := os.Truncate(path, int64(offset+4)); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeVideo(t.Context(), &downloadResult{filePath: path}); !errors.Is(err, errInvalidVideo) {
+		t.Fatalf("видео без пакетов: %v", err)
 	}
 }
 

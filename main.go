@@ -53,6 +53,7 @@ var (
 	instagramPostPath = regexp.MustCompile(`^/(p|reel|tv)/[A-Za-z0-9_-]+/?$`)
 	vkOwnerID         = regexp.MustCompile(`^-?[1-9][0-9]*$`)
 	vkVideoID         = regexp.MustCompile(`^[1-9][0-9]*$`)
+	downloadDirName   = regexp.MustCompile(`^tg-video-[0-9]+$`)
 	formatIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.:@-]{1,128}$`)
 	// страница-агрегатор Яндекс.Видео: сам yt-dlp её не разбирает (его
 	// экстрактор отстал от вёрстки) — источник достаём со страницы сами
@@ -391,10 +392,7 @@ func sendBusy(ctx context.Context, b *bot.Bot, chatID int64, text string) {
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, err := b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: text})
-	if wait := floodDelay(err); wait > 0 {
-		pauseChatFor(chatID, wait)
-	}
+	reply(ctx, b, chatID, text)
 	perChatMu.Lock()
 	delete(busyReplies, chatID)
 	perChatMu.Unlock()
@@ -423,7 +421,7 @@ func cleanupOrphanTempDirs() error {
 	}
 	cutoff := time.Now().Add(-24 * time.Hour)
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "tg-video-") {
+		if !entry.IsDir() || !downloadDirName.MatchString(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()
@@ -575,19 +573,16 @@ func main() {
 func startBot(ctx context.Context, b *bot.Bot, ytVer string) {
 	if adminChatID != 0 && settings.StartupNotify {
 		noticeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-		_, err := b.SendMessage(noticeCtx, &bot.SendMessageParams{
-			ChatID: adminChatID,
-			Text:   fmt.Sprintf("Бот запускается\nyt-dlp: %s", ytVer),
-		})
+		reply(noticeCtx, b, adminChatID, fmt.Sprintf("Бот запускается\nyt-dlp: %s", ytVer))
 		stop()
-		if err != nil {
-			log.Printf("Ошибка уведомления о запуске: %v", err)
-		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	startTime = time.Now()
+	if adminChatID != 0 {
+		go sendOwnerNotices(ctx, b)
+	}
 	b.Start(ctx)
 
 	log.Println("Бот остановлен")
@@ -616,12 +611,27 @@ func senderInfo(update *models.Update) string {
 	return fmt.Sprintf("Пользователь: Имя - %s, id - %d%s", name, u.ID, nickSuffix)
 }
 
+func sendText(ctx context.Context, b *bot.Bot, chatID int64, text string) (*models.Message, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: limitText(text, maxMessageLen)})
+}
+
+func reply(ctx context.Context, b *bot.Bot, chatID int64, text string) {
+	if time.Now().Before(chatPauseUntil(chatID)) {
+		return
+	}
+	if _, err := sendText(ctx, b, chatID, text); err != nil {
+		if wait := floodDelay(err); wait > 0 {
+			pauseChatFor(chatID, wait)
+		}
+		log.Printf("[send] не удалось ответить в чат %d: %v", chatID, err)
+	}
+}
+
 func startCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	log.Printf("[cmd] /start от %s (id=%d)", senderInfo(update), senderID(update))
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   "Привет! Я умею скачивать видео. Отправь ссылку на YouTube, VK, Instagram, TikTok или другой сайт — пришлю видео.\n\n/help — справка",
-	})
+	reply(ctx, b, update.Message.Chat.ID, "Привет! Я умею скачивать видео. Отправь ссылку на YouTube, VK, Instagram, TikTok или другой сайт — пришлю видео.\n\n/help — справка")
 }
 
 func helpCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
@@ -629,18 +639,12 @@ func helpCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if isAdmin(senderID(update)) {
 		text += "\n\nАдмин-команды:\n/log — получить лог-файл в личном чате\n/notify — вкл/выкл уведомление о запуске\n/shutdown — завершить процесс (в Docker бот перезапустится)\n/stats — статистика скачиваний\n/status — текущее состояние"
 	}
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   text,
-	})
+	reply(ctx, b, update.Message.Chat.ID, text)
 }
 
 func myidCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	log.Printf("[cmd] /myid от %s (id=%d)", senderInfo(update), senderID(update))
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   fmt.Sprintf("Твой Telegram ID: %d", senderID(update)),
-	})
+	reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Твой Telegram ID: %d", senderID(update)))
 }
 
 func statsCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
@@ -651,11 +655,8 @@ func statsCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	attempts, errs := statsAttempts, statsErrors
 	statsMu.Unlock()
 	successes := attempts - errs
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text: fmt.Sprintf("Статистика:\nПопыток: %d\nУспешно: %d\nОшибок: %d\nУспешность: %d%%\nВремя работы: %s",
-			attempts, successes, errs, successRate(attempts, errs), formatUptimeShort(time.Since(startTime))),
-	})
+	reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Статистика:\nПопыток: %d\nУспешно: %d\nОшибок: %d\nУспешность: %d%%\nВремя работы: %s",
+		attempts, successes, errs, successRate(attempts, errs), formatUptimeShort(time.Since(startTime))))
 }
 
 func statusCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
@@ -664,21 +665,15 @@ func statusCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	}
 	active := len(downloadSem)
 	ytVer := ytDlpVersion(ctx, 5*time.Second)
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text: fmt.Sprintf("Состояние:\nАктивных скачиваний: %d/%d\nyt-dlp: %s\nUptime: %s",
-			active, maxConcurrentDownloads, ytVer, formatUptimeShort(time.Since(startTime))),
-	})
+	reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Состояние:\nАктивных скачиваний: %d/%d\nyt-dlp: %s\nUptime: %s",
+		active, maxConcurrentDownloads, ytVer, formatUptimeShort(time.Since(startTime))))
 }
 
 func shutdownCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if !isAdmin(senderID(update)) {
 		return
 	}
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   "Завершаю процесс. В Docker с автоматическим перезапуском бот запустится снова.",
-	})
+	reply(ctx, b, update.Message.Chat.ID, "Завершаю процесс. В Docker с автоматическим перезапуском бот запустится снова.")
 	log.Println("Запрошена остановка через /shutdown")
 	shutdownFunc()
 }
@@ -687,22 +682,19 @@ func logCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if update.Message == nil || !privateAdmin(senderID(update), update.Message.Chat.ID) {
 		return
 	}
+	if time.Now().Before(chatPauseUntil(update.Message.Chat.ID)) {
+		return
+	}
 	log.Printf("[cmd] /log запрошен админом")
 
 	content, err := os.ReadFile(logPath)
 	if err != nil {
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   fmt.Sprintf("Ошибка чтения лога: %v", err),
-		})
+		reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Ошибка чтения лога: %v", err))
 		return
 	}
 
 	if len(content) == 0 {
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   "Лог-файл пуст.",
-		})
+		reply(ctx, b, update.Message.Chat.ID, "Лог-файл пуст.")
 		return
 	}
 
@@ -712,12 +704,12 @@ func logCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 		Document: &models.InputFileUpload{Filename: filename, Data: bytes.NewReader(content)},
 		Caption:  fmt.Sprintf("Лог бота (%s)", formatFileSize(int64(len(content)))),
 	})
+	if wait := floodDelay(err); wait > 0 {
+		pauseChatFor(update.Message.Chat.ID, wait)
+	}
 	if err != nil {
 		log.Printf("Ошибка отправки лога: %v", err)
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   fmt.Sprintf("Не удалось отправить лог-файл: %v", err),
-		})
+		reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Не удалось отправить лог-файл: %v", err))
 	}
 }
 
@@ -735,10 +727,7 @@ func notifyCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	settingsMu.Unlock()
 
 	if err != nil {
-		b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   fmt.Sprintf("Не удалось сохранить настройку: %v", err),
-		})
+		reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Не удалось сохранить настройку: %v", err))
 		return
 	}
 
@@ -746,10 +735,7 @@ func notifyCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if enabled {
 		state = "включено"
 	}
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   fmt.Sprintf("Уведомление о запуске бота: %s", state),
-	})
+	reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Уведомление о запуске бота: %s", state))
 	log.Printf("[cmd] /notify: уведомление о запуске %s", state)
 }
 
@@ -767,10 +753,7 @@ func defaultHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
 		uid := senderID(update)
 		if !userAllowed(uid) {
 			log.Printf("[access] отказ: %s, url=%s", senderInfo(update), url)
-			b.SendMessage(ctx, &bot.SendMessageParams{
-				ChatID: update.Message.Chat.ID,
-				Text:   fmt.Sprintf("Это приватный бот, скачивание недоступно. Твой ID: %d — попроси владельца открыть доступ.", uid),
-			})
+			reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Это приватный бот, скачивание недоступно. Твой ID: %d — попроси владельца открыть доступ.", uid))
 			return
 		}
 		log.Printf("—————————")
@@ -780,10 +763,7 @@ func defaultHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
 	}
 
 	log.Printf("[msg] от %s (id=%d): %q", senderInfo(update), senderID(update), text)
-	b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: update.Message.Chat.ID,
-		Text:   "Отправь ссылку на видео (YouTube, VK, Instagram, TikTok и др.) — я скачаю и пришлю файл. Или используй /help.",
-	})
+	reply(ctx, b, update.Message.Chat.ID, "Отправь ссылку на видео (YouTube, VK, Instagram, TikTok и др.) — я скачаю и пришлю файл. Или используй /help.")
 }
 
 func successRate(dl, errs int64) int64 {
@@ -852,29 +832,21 @@ func isTransientErr(err error) bool {
 	return false
 }
 
-func retryOnTransient(ctx context.Context, attempts int, fn func() error) error {
+func retryOnTransient(ctx context.Context, attempts int, retryable func(error) bool, fn func() error) error {
 	for i := 0; i < attempts; i++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		err := fn()
-		if err == nil || i+1 == attempts {
+		if err == nil || i+1 == attempts || !retryable(err) {
 			return err
 		}
 
 		// flood-wait от Telegram: ждём столько, сколько просят, вместо фиксированной паузы
 		wait := time.Duration(i+1) * time.Second
-		var tmr *bot.TooManyRequestsError
-		if errors.As(err, &tmr) {
-			if tmr.RetryAfter > 60 {
-				return err
-			}
-			if tmr.RetryAfter > 0 {
-				wait = time.Duration(tmr.RetryAfter) * time.Second
-			}
-			log.Printf("[retry] %d/%d: flood wait %s", i+1, attempts, wait)
-		} else if errors.Is(err, errDeliveryUnknown) || !isTransientErr(err) {
-			return err
+		if delay := floodDelay(err); delay > 0 {
+			wait = delay
+			log.Printf("[retry] %d/%d: пауза Telegram %s", i+1, attempts, wait)
 		} else {
 			log.Printf("[retry] %d/%d после транзиентной ошибки: %v", i+1, attempts, err)
 		}
@@ -895,15 +867,13 @@ func limitText(s string, limit int) string {
 }
 
 func sendTextWithRetry(ctx context.Context, b *bot.Bot, chatID int64, text string) error {
-	text = limitText(text, maxMessageLen)
-	err := retryOnTransient(ctx, 3, func() error {
+	err := retryOnTransient(ctx, 3, func(err error) bool {
+		return floodDelay(err) > 0 || isTransientErr(err)
+	}, func() error {
 		if err := waitForChat(ctx, chatID); err != nil {
 			return err
 		}
-		_, e := b.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: chatID,
-			Text:   text,
-		})
+		_, e := sendText(ctx, b, chatID, text)
 		if wait := floodDelay(e); wait > 0 {
 			pauseChatFor(chatID, wait)
 		}
@@ -954,15 +924,29 @@ func downloadFailNotifyText(requester, url, reason string) string {
 	return downloadNotice("⚠️ Не удалось скачать", requester, url, "❌ "+reason)
 }
 
-// notifyOwner уведомляет владельца (ADMIN_CHAT_ID) о скачиваниях других пользователей;
-// свои скачивания не уведомляем, без ADMIN_CHAT_ID молча выключено
-func notifyOwner(ctx context.Context, b *bot.Bot, uid int64, text string) {
+// Один отправитель ждёт паузу владельца, не занимая обработчики сообщений.
+var ownerNotices = make(chan string, 32)
+
+func notifyOwner(uid int64, text string) {
 	if adminChatID == 0 || uid == adminChatID {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	sendTextWithRetry(ctx, b, adminChatID, text)
+	select {
+	case ownerNotices <- text:
+	default:
+		log.Printf("[send] очередь уведомлений владельцу заполнена, пропущено: %s", text)
+	}
+}
+
+func sendOwnerNotices(ctx context.Context, b *bot.Bot) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case text := <-ownerNotices:
+			sendTextWithRetry(ctx, b, adminChatID, text)
+		}
+	}
 }
 
 func chatPauseUntil(chatID int64) time.Time {
@@ -1006,6 +990,14 @@ func waitForSend(ctx context.Context, until time.Time) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func retryUpload(err error) bool {
+	if delay := floodDelay(err); delay > 0 {
+		return delay <= time.Minute
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string, result *downloadResult) error {
@@ -1059,19 +1051,17 @@ func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string
 			setChatPause(chatID, time.Now().Add(wait))
 		} else if err != nil && ctx.Err() == nil {
 			// Если сервер принял файл, а ответ потерялся, повтор создаст дубликат.
-			var op *net.OpError
-			if errors.As(err, &op) && op.Op == "dial" {
-				return err
-			}
-			if strings.HasPrefix(err.Error(), "error do request") || strings.HasPrefix(err.Error(), "error read response") ||
-				strings.HasPrefix(err.Error(), "error decode response") {
+			var migrate *bot.MigrateError
+			if !retryUpload(err) && !errors.Is(err, bot.ErrorBadRequest) && !errors.Is(err, bot.ErrorForbidden) &&
+				!errors.Is(err, bot.ErrorUnauthorized) && !errors.Is(err, bot.ErrorNotFound) &&
+				!errors.Is(err, bot.ErrorConflict) && !errors.As(err, &migrate) {
 				return fmt.Errorf("%w: %w", errDeliveryUnknown, err)
 			}
 		}
 		return err
 	}
 
-	err := retryOnTransient(ctx, 2, send)
+	err := retryOnTransient(ctx, 2, retryUpload, send)
 	if !errors.Is(err, bot.ErrorBadRequest) || ctx.Err() != nil {
 		return err
 	}
@@ -1080,7 +1070,7 @@ func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string
 		if strings.Contains(reason, marker) {
 			log.Printf("[send] видео не ушло: %v, пробую документом", err)
 			asDocument = true
-			return retryOnTransient(ctx, 2, send)
+			return retryOnTransient(ctx, 2, retryUpload, send)
 		}
 	}
 	return err
@@ -1111,9 +1101,7 @@ func notifyAfterFlood(ctx context.Context, b *bot.Bot, chatID int64, status *mod
 				return err
 			}
 		}
-		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_, err := b.SendMessage(attempt, &bot.SendMessageParams{ChatID: chatID, Text: text})
+		_, err := sendText(ctx, b, chatID, text)
 		return err
 	}
 	defer setChatPause(chatID, time.Time{})
@@ -1214,16 +1202,13 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 			deleteStatus(ctx, b, chatID, statusMsg.ID)
 		}
 		if notification != "" {
-			notifyOwner(ctx, b, uid, notification)
+			notifyOwner(uid, notification)
 		}
 	}()
 
 	log.Printf("[download] начало: url=%s", url)
 
-	statusMsg, statusErr := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID: chatID,
-		Text:   "Начинаю скачивание…",
-	})
+	statusMsg, statusErr := sendText(ctx, b, chatID, "Начинаю скачивание…")
 	if statusErr != nil {
 		// библиотека возвращает non-nil Message даже при ошибке — обнуляем,
 		// иначе EditMessageText/DeleteMessage будут бить в message_id=0
@@ -1304,7 +1289,7 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 			return
 		}
 		resumeAt = time.Time{}
-		_, err := b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: limitText(text, maxMessageLen)})
+		_, err := sendText(ctx, b, chatID, text)
 		if wait := floodDelay(err); wait > 0 {
 			resumeAt = time.Now().Add(wait)
 		} else if isTransientErr(err) {
@@ -1437,7 +1422,8 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-select_streams", "V:0",
-		"-show_entries", "stream=codec_type:format=duration",
+		"-count_packets", "-read_intervals", "%+#1",
+		"-show_entries", "stream=codec_type,nb_read_packets:format=duration",
 		"-show_error", "-of", "json", result.filePath,
 	)
 	output, err := cmd.Output()
@@ -1462,13 +1448,14 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 	var meta struct {
 		Streams []struct {
 			CodecType string `json:"codec_type"`
+			Packets   int    `json:"nb_read_packets,string"`
 		}
 		Format struct{ Duration string }
 	}
 	if err := json.Unmarshal(output, &meta); err != nil {
 		return fmt.Errorf("ошибка разбора ffprobe: %w", err)
 	}
-	if len(meta.Streams) == 0 || meta.Streams[0].CodecType != "video" {
+	if len(meta.Streams) == 0 || meta.Streams[0].CodecType != "video" || meta.Streams[0].Packets < 1 {
 		return errInvalidVideo
 	}
 	if seconds, err := strconv.ParseFloat(meta.Format.Duration, 64); result.duration == 0 && err == nil && seconds > 0 {
@@ -1652,15 +1639,19 @@ var sourcePatterns = []struct {
 		func(m []string) string { return vkSourceURL(m[1], m[2]) },
 	},
 	{
-		regexp.MustCompile(`rutube\.ru/video/([0-9a-f]{32})`),
+		regexp.MustCompile(`rutube\.ru/(?:video|(?:play/)?embed)/([0-9a-z]{32})(?:$|[/?#&"'\s<>\\])`),
 		func(m []string) string { return "https://rutube.ru/video/" + m[1] + "/" },
+	},
+	{
+		regexp.MustCompile(`rutube\.ru/(?:play|video)/embed/([0-9]+)(?:$|[/?#&"'\s<>\\])`),
+		func(m []string) string { return "https://rutube.ru/play/embed/" + m[1] },
 	},
 	{
 		regexp.MustCompile(`(?:dzen\.ru|zen\.yandex\.ru)/video/watch/([A-Za-z0-9_-]+)`),
 		func(m []string) string { return "https://dzen.ru/video/watch/" + m[1] },
 	},
 	{
-		regexp.MustCompile(`ok\.ru/video/(\d+)`),
+		regexp.MustCompile(`ok\.ru/video(?:embed)?/(\d+)`),
 		func(m []string) string { return "https://ok.ru/video/" + m[1] },
 	},
 	{
@@ -1673,20 +1664,15 @@ var sourcePatterns = []struct {
 // Сканируются варианты текста страницы: сырой HTML и с раскрытыми HTML-энтити
 // и percent-кодировкой (в src iframe вложенная ссылка закодирована).
 func findSourceURL(body string) string {
-	unescaped := html.UnescapeString(body)
-	variants := make([]string, 0, 4)
-	addVariant := func(v string) {
-		for _, x := range variants {
-			if x == v {
-				return
-			}
-		}
-		variants = append(variants, v)
+	variants := []string{body}
+	if unescaped := html.UnescapeString(body); unescaped != body {
+		variants = append(variants, unescaped)
 	}
-	addVariant(body)
-	addVariant(unescaped)
-	addVariant(unescapePercent(body))
-	addVariant(unescapePercent(unescaped))
+	for _, text := range variants {
+		if decoded := unescapePercent(text); !slices.Contains(variants, decoded) {
+			variants = append(variants, decoded)
+		}
+	}
 
 	for _, text := range variants {
 		for _, player := range playerRe.FindAllStringSubmatch(text, -1) {
@@ -1718,6 +1704,9 @@ func sourceURL(text string) string {
 // невалидные вхождения («100%», «%zz») остаются как есть — url.PathUnescape
 // спотыкается о любую «%» в CSS/JS страницы и отказывается целиком
 func unescapePercent(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
@@ -1881,11 +1870,19 @@ func instagramLoginRetryURL(rawURL, message string) string {
 		return ""
 	}
 	message = strings.ToLower(message)
-	if !strings.HasPrefix(message, "[instagram] ") ||
-		(!strings.Contains(message, "empty media response") && !strings.Contains(message, "login required")) {
+	if !strings.HasPrefix(message, "[instagram] ") {
 		return ""
 	}
-	return "https://www.instagram.com" + strings.TrimSuffix(u.Path, "/") + "/"
+	for _, marker := range []string{
+		"empty media response", "login required", "restricted video",
+		"the webpage request was redirected to the login page",
+		"this content is only available for registered users who follow this account",
+	} {
+		if strings.Contains(message, marker) {
+			return "https://www.instagram.com" + strings.TrimSuffix(u.Path, "/") + "/"
+		}
+	}
+	return ""
 }
 
 func readDownloadResult(dir string) (*downloadResult, int64, error) {
@@ -1984,6 +1981,7 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 	var lastErr error
 	var rejected error
 	var excluded string
+	var retryFilters string
 	var dir string
 	audioRetried := false
 	for i := 0; i < len(sortKeys); i++ {
@@ -2001,7 +1999,12 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		}
 		log.Printf("[yt-dlp] попытка %d/%d: url=%s sort=%s", i+1, len(sortKeys), url, sortKey)
 
-		args := ytDlpArgs(dir, sortKey, i == len(sortKeys)-1, excluded)
+		filters := excluded
+		retryingMerge := retryFilters != ""
+		if retryingMerge {
+			filters, retryFilters = retryFilters, ""
+		}
+		args := ytDlpArgs(dir, sortKey, i == len(sortKeys)-1, filters)
 		if cookiesPath != "" {
 			args = append(args, "--cookies", cookiesPath)
 		}
@@ -2049,10 +2052,16 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 					break
 				}
 				audio = strings.TrimSpace(audio)
-				if errors.Is(err, errVideoTooLarge) && audio != "" && shouldRetryAudio(dir, id, audio) {
-					id = audio
-					// Один дополнительный повтор не вытесняет следующее качество.
-					if !audioRetried && formatIDPattern.MatchString(audio) {
+				if errors.Is(err, errVideoTooLarge) && audio != "" {
+					videoFits, audioFits := splitTracksFit(dir, id, audio)
+					if videoFits && !audioFits {
+						id = audio
+					}
+					if videoFits && !audioRetried && formatIDPattern.MatchString(audio) {
+						// При превышении после склейки вернём исходный звук на следующем качестве.
+						if audioFits {
+							retryFilters = excluded + `[format_id!="` + audio + `"]`
+						}
 						sortKeys = slices.Insert(sortKeys, i+1, sortKey)
 						audioRetried = true
 					}
@@ -2069,6 +2078,9 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 			if !strings.HasPrefix(msg, "postprocessing:") {
 				if rejected != nil && strings.Contains(msg, "requested format is not available") {
 					lastErr = rejected
+					if retryingMerge {
+						continue
+					}
 				}
 				break
 			}
@@ -2085,29 +2097,29 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 }
 
 // yt-dlp оставляет готовую дорожку в файле <название>.f<ID>.<расширение>.
-func shouldRetryAudio(dir, video, audio string) bool {
+func splitTracksFit(dir, video, audio string) (videoFits, audioFits bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return false
+		return false, false
 	}
-	found := false
 	for _, entry := range entries {
 		name := entry.Name()
 		base := strings.TrimSuffix(name, filepath.Ext(name))
-		if strings.HasSuffix(base, ".f"+audio) {
-			// Если обе дорожки укладываются в лимит, слишком большим мог оказаться результат склейки.
-			info, err := entry.Info()
-			if err != nil || !info.Mode().IsRegular() || info.Size() <= maxFileSize {
-				return false
-			}
+		isVideo := strings.HasSuffix(base, ".f"+video)
+		if !isVideo && !strings.HasSuffix(base, ".f"+audio) {
+			continue
 		}
-		if strings.HasSuffix(base, ".f"+video) {
-			// При неизвестной длине ответа yt-dlp может успеть начать звук до проверки размера.
-			info, err := entry.Info()
-			found = err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxFileSize
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxFileSize {
+			continue
+		}
+		if isVideo {
+			videoFits = true
+		} else {
+			audioFits = true
 		}
 	}
-	return found
+	return videoFits, audioFits
 }
 
 // truncateUTF8 обрезает строку до max байт, не разрывая UTF-8 символ
