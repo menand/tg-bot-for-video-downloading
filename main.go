@@ -580,11 +580,21 @@ func startBot(ctx context.Context, b *bot.Bot, ytVer string) {
 		return
 	}
 	startTime = time.Now()
+	noticesCtx, stopNotices := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopNotices()
+	drain := make(chan struct{})
+	var notices sync.WaitGroup
 	if adminChatID != 0 {
-		go sendOwnerNotices(ctx, b)
+		notices.Go(func() { sendOwnerNotices(noticesCtx, b, drain) })
 	}
 	b.Start(ctx)
 
+	// После 30 секунд ожидания библиотека может вернуть управление до выхода обработчиков.
+	// Очередь оставляем открытой для поздних отправителей.
+	close(drain)
+	timer := time.AfterFunc(5*time.Second, stopNotices)
+	notices.Wait()
+	timer.Stop()
 	log.Println("Бот остановлен")
 }
 
@@ -814,6 +824,9 @@ func isTransientErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, s := range []string{
 		"connection reset",
@@ -938,14 +951,20 @@ func notifyOwner(uid int64, text string) {
 	}
 }
 
-func sendOwnerNotices(ctx context.Context, b *bot.Bot) {
-	for {
+func sendOwnerNotices(ctx context.Context, b *bot.Bot, drain <-chan struct{}) {
+	for ctx.Err() == nil {
+		var text string
 		select {
 		case <-ctx.Done():
 			return
-		case text := <-ownerNotices:
-			sendTextWithRetry(ctx, b, adminChatID, text)
+		case text = <-ownerNotices:
+		case <-drain:
+			if len(ownerNotices) == 0 {
+				return
+			}
+			text = <-ownerNotices
 		}
+		sendTextWithRetry(ctx, b, adminChatID, text)
 	}
 }
 
@@ -1292,7 +1311,7 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 		_, err := sendText(ctx, b, chatID, text)
 		if wait := floodDelay(err); wait > 0 {
 			resumeAt = time.Now().Add(wait)
-		} else if isTransientErr(err) {
+		} else if ctx.Err() == nil && isTransientErr(err) {
 			resumeAt = time.Now().Add(time.Second)
 		} else if err != nil {
 			log.Printf("[send] не удалось сообщить об ошибке (chatID=%d): %v", chatID, err)
@@ -1619,6 +1638,16 @@ func vkSourceURL(oid, id string) string {
 	return "https://vkvideo.ru/video" + oid + "_" + id
 }
 
+const rutubeTail = `(?:/?\?([^#"'\s<>\\]*))?(?:$|[/?#&"'\s<>\\])`
+
+func rutubeURL(base, query string) string {
+	values, _ := url.ParseQuery(strings.ReplaceAll(query, "&amp;", "&"))
+	if p := values.Get("p"); p != "" {
+		return base + "?p=" + url.QueryEscape(p)
+	}
+	return base
+}
+
 // sourcePatterns — известные встраиваемые плееры страниц-агрегаторов:
 // первое совпадение выигрывает, от точных «плеерных» якорей к запасным
 var sourcePatterns = []struct {
@@ -1639,19 +1668,19 @@ var sourcePatterns = []struct {
 		func(m []string) string { return vkSourceURL(m[1], m[2]) },
 	},
 	{
-		regexp.MustCompile(`rutube\.ru/(?:video|(?:play/)?embed)/([0-9a-z]{32})(?:$|[/?#&"'\s<>\\])`),
-		func(m []string) string { return "https://rutube.ru/video/" + m[1] + "/" },
+		regexp.MustCompile(`rutube\.ru/(?:video|(?:play/)?embed)/([0-9a-z]{32})` + rutubeTail),
+		func(m []string) string { return rutubeURL("https://rutube.ru/video/"+m[1]+"/", m[2]) },
 	},
 	{
-		regexp.MustCompile(`rutube\.ru/(?:play|video)/embed/([0-9]+)(?:$|[/?#&"'\s<>\\])`),
-		func(m []string) string { return "https://rutube.ru/play/embed/" + m[1] },
+		regexp.MustCompile(`rutube\.ru/(?:play|video)/embed/([0-9]+)` + rutubeTail),
+		func(m []string) string { return rutubeURL("https://rutube.ru/play/embed/"+m[1], m[2]) },
 	},
 	{
 		regexp.MustCompile(`(?:dzen\.ru|zen\.yandex\.ru)/video/watch/([A-Za-z0-9_-]+)`),
 		func(m []string) string { return "https://dzen.ru/video/watch/" + m[1] },
 	},
 	{
-		regexp.MustCompile(`ok\.ru/video(?:embed)?/(\d+)`),
+		regexp.MustCompile(`(?:ok|odnoklassniki)\.ru/video(?:embed)?/(\d+(?:-\d+)*)(?:$|[/?#&"'\s<>\\])`),
 		func(m []string) string { return "https://ok.ru/video/" + m[1] },
 	},
 	{
@@ -1676,8 +1705,15 @@ func findSourceURL(body string) string {
 
 	for _, text := range variants {
 		for _, player := range playerRe.FindAllStringSubmatch(text, -1) {
-			if src := sourceURL(unescapePercent(html.UnescapeString(player[1]))); src != "" {
+			// В прямой ссылке %26 и %2B могут быть частью значения параметра.
+			raw := html.UnescapeString(player[1])
+			if src := sourceURL(raw); src != "" {
 				return src
+			}
+			if decoded := unescapePercent(raw); decoded != raw {
+				if src := sourceURL(decoded); src != "" {
+					return src
+				}
 			}
 		}
 	}
@@ -2079,6 +2115,12 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 				if rejected != nil && strings.Contains(msg, "requested format is not available") {
 					lastErr = rejected
 					if retryingMerge {
+						continue
+					}
+				}
+				// format.txt появляется только после получения метаданных и выбора дорожек.
+				if retryingMerge {
+					if _, err := os.Stat(filepath.Join(dir, "format.txt")); err == nil {
 						continue
 					}
 				}
