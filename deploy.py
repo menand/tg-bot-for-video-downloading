@@ -29,8 +29,11 @@ def notify(text):
         config = run(*COMPOSE, "config", "--format", "json",
                      data=b"services: {bot: {image: unused, env_file: .env}}")
         env = json.loads(config)["services"]["bot"]["environment"]
+        admin = env.get("ADMIN_CHAT_ID") or "0"
+        if not admin.isascii() or not admin.isdecimal() or not 0 < int(admin) < 2**63:
+            return
         url = "https://api.telegram.org/bot" + env["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
-        body = urlencode({"chat_id": env["ADMIN_CHAT_ID"], "text": text}).encode()
+        body = urlencode({"chat_id": admin, "text": text}).encode()
         with urlopen(url, body, timeout=10) as response:
             if not json.load(response)["ok"]:
                 raise ValueError()
@@ -87,6 +90,8 @@ def deploy():
         if new == old:
             return 0
         run("git", "merge-base", "--is-ancestor", old, new)
+        if run("git", "ls-tree", "--name-only", new, "--", ".env", "data"):
+            raise RuntimeError("коммит затрагивает серверные .env или data")
         stage = f"сборка и тесты {new[:8]}"
         print(f"Обновление видеобота {old[:8]} → {new[:8]}", flush=True)
         spec = subprocess.check_output(["git", "show", new + ":docker-compose.yml"])
@@ -104,7 +109,7 @@ def deploy():
         try:
             start(spec, "candidate")
             # Fast-forward именно на проверенный SHA, даже если на GitHub уже есть новый пуш.
-            run("git", "merge", "--ff-only", new)
+            run("git", "merge", "--ff-only", "--no-overwrite-ignore", new)
         except Exception as err:
             print(err, file=sys.stderr)
             notify(f"❌ Видеобот. Не удалось завершить {stage}. Возвращаю {old[:8]}.")

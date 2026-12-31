@@ -69,6 +69,22 @@ services:
             # Прерывание после записи HEAD уже не требует отката.
             deploy.PENDING.write_text(new)
             assert deploy.deploy() == 0 and not deploy.PENDING.exists() and current() == last
+            original = Path(".env").read_text()
+            for value in ("-77", "0", "группа"):
+                Path(".env").write_text(f"TELEGRAM_BOT_TOKEN=test\nADMIN_CHAT_ID={value}\n")
+                with patch.object(deploy, "urlopen") as send:
+                    deploy.notify("Проверка получателя")
+                    send.assert_not_called()
+            Path(".env").write_text(original)
+            for name in (".env", "data/bot-settings.json"):
+                file = source / name
+                file.parent.mkdir(exist_ok=True)
+                file.write_text("test")
+                deploy.run("git", "-C", str(source), "add", "-f", name)
+                commit(source, good)
+                assert deploy.deploy() == 1 and current() == last and "проверка GitHub" in messages[-1]
+                assert Path(".env").read_text() == original and deploy.run("git", "rev-parse", "HEAD") == new
+                deploy.run("git", "-C", str(source), "rm", "--cached", name)
     finally:
         deploy.run(*compose, "down", "-t", "1")
         subprocess.run(["docker", "image", "rm", image, image + ":rollback", image + ":candidate"])
