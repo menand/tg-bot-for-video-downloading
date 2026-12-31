@@ -30,8 +30,8 @@ services:
     network_mode: none
     stop_grace_period: 1s
 """)
-    good = 'CMD ["sh", "-c", "echo Бот запущен \'(admin=42)\'; exec sleep 300"]\n'
-    old = commit(source, good)
+    good = 'CMD ["sh", "-c", "echo 2026/12/31 12:00:00.000000 Бот запущен \'(admin=42)\' getUpdates OK; exec sleep 300"]\n'
+    old = commit(source, good.replace(" getUpdates OK", ""))
     project = "video-test-" + root.name.lower()
     deploy.run("git", "clone", "-q", str(source), project)
     os.chdir(project)
@@ -61,11 +61,16 @@ services:
             commit(source, 'CMD ["false"]\n')
             assert deploy.deploy() == 1 and current() and current() != first
             assert deploy.run("git", "rev-parse", "HEAD") == old and "откат" in messages[-1]
-            new = commit(source, "ENV VERSION=2\n" + good)
+            # Конфликт после готовности должен вызвать откат даже при быстром росте журнала.
+            conflict = "sleep 3; echo 2026/12/31 12:00:03.000000 [poll] Telegram отклонил getUpdates: conflict; seq 1 300; "
+            commit(source, good.replace("exec sleep", conflict + "exec sleep"))
+            assert deploy.deploy() == 1 and deploy.run("git", "rev-parse", "HEAD") == old
+            assert "откат" in messages[-1] and current()
+            new = commit(source, "ENV VERSION=2\n" + good.replace("exec sleep", "seq 1 300; exec sleep"))
             assert deploy.deploy() == 0 and deploy.run("git", "rev-parse", "HEAD") == new
             assert new[:8] in messages[-1] and not deploy.PENDING.exists()
             last = current()
-            assert deploy.deploy() == 0 and current() == last and len(messages) == 4
+            assert deploy.deploy() == 0 and current() == last and len(messages) == 6
             # Прерывание после записи HEAD уже не требует отката.
             deploy.PENDING.write_text(new)
             assert deploy.deploy() == 0 and not deploy.PENDING.exists() and current() == last

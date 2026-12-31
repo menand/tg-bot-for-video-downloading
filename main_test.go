@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 	"unicode/utf8"
@@ -379,6 +381,21 @@ func TestFindSourceURL(t *testing.T) {
 			"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
 		},
 		{
+			"фрагмент после ID не меняет плеер VK",
+			`<iframe src="//vk.com/video_ext.php?oid=-1&amp;id=8#t=15"></iframe><iframe src="//youtube.com/embed/abcdefghijk"></iframe>`,
+			"https://vkvideo.ru/video-1_8",
+		},
+		{
+			"битые идентификаторы VK не заслоняют другой плеер",
+			`<iframe src="//vk.com/video_ext.php?oid=bad&id=8"></iframe><iframe src="//vk.com/video_ext.php?oid=-1&id=-9"></iframe><iframe src="//youtube.com/embed/abcdefghijk"></iframe>`,
+			"https://www.youtube.com/watch?v=abcdefghijk",
+		},
+		{
+			"прямые ссылки VK с нулём или лишними символами пропускаются",
+			`<iframe src="//vk.com/video0_8"></iframe><iframe src="//vk.com/video-1_0"></iframe><iframe src="//vk.com/video-1_8bad"></iframe><iframe src="//vk.com/video12_34?list=abc"></iframe>`,
+			"https://vkvideo.ru/video12_34",
+		},
+		{
 			"плеер YouTube важнее рекомендации VK",
 			`<a href="https://vk.com/video-1_2">Ещё</a><iframe src="https://youtube.com/embed/abcdefghijk"></iframe>`,
 			"https://www.youtube.com/watch?v=abcdefghijk",
@@ -454,9 +471,7 @@ func TestCheckDownloadURL(t *testing.T) {
 }
 
 func TestCleanupOrphans(t *testing.T) {
-	oldDir := downloadDir
-	t.Cleanup(func() { downloadDir = oldDir })
-	downloadDir = t.TempDir()
+	useTempDownloadDir(t)
 	stale := filepath.Join(downloadDir, "tg-video-123")
 	active := filepath.Join(downloadDir, "tg-video-456")
 	foreign := filepath.Join(downloadDir, "other")
@@ -538,11 +553,16 @@ func TestRetryTiming(t *testing.T) {
 	})
 }
 
-func stubDownloader(t *testing.T, script string) {
+func useTempDownloadDir(t *testing.T) {
 	t.Helper()
 	old := downloadDir
 	t.Cleanup(func() { downloadDir = old })
 	downloadDir = t.TempDir()
+}
+
+func stubDownloader(t *testing.T, script string) {
+	t.Helper()
+	useTempDownloadDir(t)
 	bin := filepath.Join(t.TempDir(), "yt-dlp")
 	data := `#!/bin/sh
 set -eu
@@ -813,7 +833,7 @@ func TestHandlerLimit(t *testing.T) {
 			}
 			return `{"ok":true,"result":[` + strings.Join(updates, ",") + `]}`
 		}
-		opts := append(botOptions(), bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client), bot.WithDefaultHandler(func(context.Context, *bot.Bot, *models.Update) {
+		opts := append(botOptions("тест"), bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client), bot.WithDefaultHandler(func(context.Context, *bot.Bot, *models.Update) {
 			active <- struct{}{}
 			<-ctx.Done()
 		}))
@@ -830,16 +850,27 @@ func TestHandlerLimit(t *testing.T) {
 }
 
 func TestForbiddenBeforeDownload(t *testing.T) {
+	admin := adminChatID
+	adminChatID = 42
+	t.Cleanup(func() { adminChatID = admin })
 	attempts, errs := statsAttempts, statsErrors
 	t.Cleanup(func() { statsAttempts, statsErrors = attempts, errs })
 	stubDownloader(t, `touch ../started`+completeDownload)
 	for _, code := range []int{401, 403, 429} {
 		calls := 0
+		var notice string
 		b := testBot(t, func(r *http.Request) string {
+			if r.FormValue("chat_id") == "42" {
+				notice = r.FormValue("text")
+				return ""
+			}
 			calls++
 			return fmt.Sprintf(`{"ok":false,"error_code":%d,"parameters":{"retry_after":90}}`, code)
 		})
 		handleVideoURL(t.Context(), b, 11, 11, "тест", "https://8.8.8.8/video")
+		if !strings.Contains(notice, "https://8.8.8.8/video") || !strings.Contains(notice, "Telegram") {
+			t.Fatalf("%d: нет уведомления владельцу: %q", code, notice)
+		}
 		_, err := os.Stat(filepath.Join(downloadDir, "started"))
 		if calls != 1 || !os.IsNotExist(err) || len(downloadSem) != 0 || len(perChatActive) != 0 {
 			t.Fatalf("%d: вызовов %d, загрузчик %v", code, calls, err)
@@ -906,6 +937,7 @@ func TestOwnerNotifiedAfterUserFlood(t *testing.T) {
 }
 
 func TestDeleteStatusAfterFlood(t *testing.T) {
+	const chatID = 82
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		calls := make(chan time.Duration, 3)
@@ -916,16 +948,67 @@ func TestDeleteStatusAfterFlood(t *testing.T) {
 			}
 			return `{"ok":true,"result":true}`
 		})
-		deleteStatus(t.Context(), b, 11, 12)
+		deleteStatus(t.Context(), b, chatID, 12)
 		if len(calls) != 1 || time.Since(start) != 0 {
 			t.Fatal("обработчик ждал или не выдержал паузу")
 		}
-		time.Sleep(8 * time.Second)
+		// Пока удаление ждёт повторной попытки, пришло более долгое ограничение.
+		time.Sleep(time.Second)
+		setChatPause(chatID, start.Add(10*time.Second))
+		defer setChatPause(chatID, time.Time{})
+		time.Sleep(10 * time.Second)
 		synctest.Wait()
-		if len(calls) != 2 || <-calls != 0 || <-calls != 7*time.Second {
+		if len(calls) != 2 || <-calls != 0 || <-calls != 10*time.Second {
 			t.Fatal("не соблюдена пауза перед удалением статуса")
 		}
 	})
+}
+
+func TestOverlappingChatPauses(t *testing.T) {
+	for _, tc := range []struct{ method, videoReply string }{
+		{"editMessageText", `{"ok":false,"error_code":429,"parameters":{"retry_after":61}}`},
+		{"deleteMessage", ""},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			stubDownloader(t, completeDownload)
+			attempts, errs := statsAttempts, statsErrors
+			t.Cleanup(func() { statsAttempts, statsErrors = attempts, errs })
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var calls []time.Duration
+				var b *bot.Bot
+				b = testBot(t, func(r *http.Request) string {
+					method := filepath.Base(r.URL.Path)
+					switch method {
+					case "sendMessage":
+						if r.FormValue("text") == "занято" {
+							return `{"ok":false,"error_code":429,"parameters":{"retry_after":90}}`
+						}
+					case "sendVideo":
+						sendBusy(t.Context(), b, 81, "занято")
+						return tc.videoReply
+					case "editMessageText", "deleteMessage":
+						if method == "deleteMessage" || strings.Contains(r.FormValue("text"), "Telegram ограничил") {
+							if method != tc.method {
+								t.Errorf("ожидался %s, вызван %s", tc.method, method)
+							}
+							calls = append(calls, time.Since(start))
+						}
+					}
+					return ""
+				})
+				handleVideoURL(t.Context(), b, 81, 81, "тест", "https://8.8.8.8/video")
+				if time.Since(start) != 0 || len(downloadSem) != 0 || len(sendSem) != 0 {
+					t.Fatal("обработчик или слот занят до конца паузы")
+				}
+				time.Sleep(91 * time.Second)
+				synctest.Wait()
+				if len(calls) != 1 || calls[0] != 90*time.Second {
+					t.Fatalf("ожидался один вызов через 90 с, получено %v", calls)
+				}
+			})
+		})
+	}
 }
 
 func TestLongNotification(t *testing.T) {
@@ -1067,6 +1150,90 @@ esac
 `+completeDownload)
 	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOversizedVideoDuringAudioDownload(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+ *res:720*)
+    printf '137\n136\n140\n' > format.txt
+    dd if=/dev/zero of=film.f137.mp4 bs=1 count=1 seek=52428800 2>/dev/null
+    touch film.f140.m4a.part
+    exit 0;;
+ *'bv[format_id!="137"]'*res:480*) ;;
+ *) echo 'ERROR: Requested format is not available'; exit 1;;
+esac
+`+completeDownload)
+	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOversizedCompletedAudio(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+ *'-f bv[vcodec'*res:720*)
+    printf '137\n136\n140\n' > format.txt
+    echo video > film.f137.mp4
+    dd if=/dev/zero of=film.f140.m4a bs=1 count=1 seek=52428800 2>/dev/null
+    # Обе дорожки уже скачаны, проверка размера срабатывает во время склейки.
+    sleep 2
+    exit 1;;
+ *'-f bv[format_id!="140"][vcodec'*res:720*) ;;
+ *) echo 'ERROR: Requested format is not available'; exit 1;;
+esac
+`+completeDownload)
+	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBusyPauseWhileQueued(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "film.mp4")
+	if err := os.WriteFile(path, []byte("video"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, seconds := range []int{60, 61} {
+		t.Run(fmt.Sprint(seconds), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				old := sendSem
+				sendSem = make(chan struct{}, 1)
+				defer func() { sendSem = old }()
+				sendSem <- struct{}{}
+				start := time.Now()
+				var sent bool
+				b := testBot(t, func(r *http.Request) string {
+					if filepath.Base(r.URL.Path) == "sendMessage" {
+						return fmt.Sprintf(`{"ok":false,"error_code":429,"parameters":{"retry_after":%d}}`, seconds)
+					}
+					sent = true
+					if time.Since(start) < time.Duration(seconds)*time.Second {
+						t.Error("файл отправлен во время паузы")
+					}
+					return ""
+				})
+				done := make(chan error, 1)
+				go func() { done <- sendVideoFile(t.Context(), b, 81, "", &downloadResult{filePath: path}) }()
+				synctest.Wait()
+				sendBusy(t.Context(), b, 81, "занято")
+				<-sendSem
+				synctest.Wait()
+				if len(sendSem) != 0 {
+					t.Error("слот занят во время паузы")
+				}
+				err := <-done
+				if seconds == 60 {
+					if !sent || err != nil || time.Since(start) != time.Minute {
+						t.Errorf("отправка %v, ошибка %v, прошло %v", sent, err, time.Since(start))
+					}
+				} else if sent || floodDelay(err) != 61*time.Second || time.Since(start) != 0 {
+					t.Errorf("длинная пауза: отправка %v, ошибка %v, прошло %v", sent, err, time.Since(start))
+				}
+				time.Sleep(time.Until(start.Add(time.Duration(seconds) * time.Second)))
+				synctest.Wait()
+			})
+		})
 	}
 }
 
@@ -1329,7 +1496,7 @@ func TestBotShutdown(t *testing.T) {
 					}
 					return ""
 				}
-				opts := append(botOptions(), bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client))
+				opts := append(botOptions("тест"), bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client))
 				b, err := bot.New("1:test", opts...)
 				if err != nil {
 					t.Fatal(err)
@@ -1344,5 +1511,136 @@ func TestBotShutdown(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestBusyReplyPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		if ok, _ := acquireChatSlot(81); !ok {
+			t.Fatal("чат уже занят")
+		}
+		calls := 0
+		b := testBot(t, func(req *http.Request) string {
+			calls++
+			if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 2*time.Second {
+				t.Fatal("нет короткого таймаута предупреждения")
+			}
+			return `{"ok":false,"error_code":429,"parameters":{"retry_after":60}}`
+		})
+		for range 10 {
+			handleVideoURL(t.Context(), b, 81, 81, "тест", "https://8.8.8.8/video")
+		}
+		releaseChatSlot(81)
+		if _, paused := acquireChatSlot(81); !paused || calls != 1 || time.Since(start) != 0 {
+			t.Fatalf("пауза %v, вызовов %d, прошло %v", paused, calls, time.Since(start))
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if ok, _ := acquireChatSlot(81); !ok {
+			t.Fatal("чат остался заблокирован")
+		}
+		releaseChatSlot(81)
+	})
+}
+
+func TestUploadRetry(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "film.mp4")
+	if err := os.WriteFile(file, []byte("video"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		failure error
+		body    io.Reader
+		want    int
+	}{
+		{"отказ до отправки", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, nil, 2},
+		{"потерянный ответ", io.ErrUnexpectedEOF, nil, 1},
+		{"сброс при чтении", &net.OpError{Op: "read", Err: errors.New("connection reset")}, nil, 1},
+		{"обрыв тела ответа", nil, iotest.ErrReader(io.ErrUnexpectedEOF), 1},
+		{"оборванный JSON", nil, strings.NewReader(`{"ok":true,"result":`), 1},
+		{"неверный тип результата", nil, strings.NewReader(`{"ok":true,"result":true}`), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				client := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+					calls++
+					defer req.Body.Close()
+					if tc.want == 1 {
+						if _, err := io.Copy(io.Discard, req.Body); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if calls == 1 {
+						if tc.body != nil {
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(tc.body)}, nil
+						}
+						return nil, tc.failure
+					}
+					return telegramStub(func(*http.Request) string { return "" }).Do(req)
+				})}
+				b, err := bot.New("1:test", bot.WithSkipGetMe(), bot.WithHTTPClient(time.Minute, client))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = sendVideoFile(t.Context(), b, 12, "", &downloadResult{filePath: file})
+				if calls != tc.want || tc.want == 1 && !errors.Is(err, errDeliveryUnknown) || tc.want == 2 && err != nil {
+					t.Fatalf("попыток %d, ошибка %v", calls, err)
+				}
+			})
+		})
+	}
+}
+
+func TestReadyAfterPoll(t *testing.T) {
+	for _, first := range []string{`[]`, `[{"update_id":1}]`} {
+		t.Run(first, func(t *testing.T) {
+			checkReadyAfterPoll(t, first)
+		})
+	}
+}
+
+func checkReadyAfterPoll(t *testing.T, first string) {
+	ready := 0
+	var body string
+	client := telegramClient{
+		HttpClient: telegramStub(func(*http.Request) string { return body }),
+		onReady:    func() { ready++ },
+	}
+	for _, tc := range []struct {
+		method, response string
+		want             int
+	}{
+		{"getMe", `{"ok":true,"result":{}}`, 0},
+		{"getUpdates", `{"ok":false,"error_code":409}`, 0},
+		{"getUpdates", `{"ok":true,"result":null}`, 0},
+		{"getUpdates", `{"ok":true,"result":` + first + `}`, 1},
+		{"getUpdates", `{"ok":true,"result":[]}`, 1},
+	} {
+		body = tc.response
+		req, err := http.NewRequestWithContext(t.Context(), "POST", "https://example.invalid/"+tc.method, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(data) != body || ready != tc.want {
+			t.Fatalf("%s: ответ %q, готовность %d, ошибка %v", tc.method, data, ready, err)
+		}
+	}
+}
+
+func TestInformationErrorStopsLadder(t *testing.T) {
+	stubDownloader(t, "echo try >> ../tries\necho 'ERROR: Unable to extract video information' >&2; exit 1")
+	_, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+	tries, readErr := os.ReadFile(filepath.Join(downloadDir, "tries"))
+	if err == nil || !strings.Contains(err.Error(), "information") || readErr != nil || string(tries) != "try\n" {
+		t.Fatalf("ошибка %v, попытки %q, чтение %v", err, tries, readErr)
 	}
 }

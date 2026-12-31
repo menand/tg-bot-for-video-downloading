@@ -46,22 +46,29 @@ def start(spec, tag):
     run(*COMPOSE, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "bot",
         data=spec, timeout=120)
     cid = run(*COMPOSE, "ps", "-aq", "bot", data=spec)
-    # Сообщение появляется после проверки yt-dlp, авторизации в Telegram и подготовки каталога.
-    deadline = time.monotonic() + 90
+    # Холодный старт yt-dlp и первый длинный запрос getUpdates могут занять по минуте.
+    deadline = time.monotonic() + 150
     ready = None
     while time.monotonic() < deadline:
         status = run("docker", "inspect", "-f", "{{.State.Running}} {{.RestartCount}}", cid)
         if status != "true 0":
             raise RuntimeError("контейнер остановлен или перезапущен")
-        if ready is None:
-            logs = subprocess.check_output(["docker", "logs", "--tail", "300", cid],
-                                           stderr=subprocess.STDOUT, timeout=10)
-            if "Бот запущен (admin=".encode() in logs:
+        # Контейнер пересоздан. Читаем с запуска, чтобы не потерять событие между опросами.
+        logs = subprocess.check_output(["docker", "logs", cid],
+                                       stderr=subprocess.STDOUT, timeout=10)
+        for line in logs.splitlines():
+            # Убираем дату и время Go, чтобы сравнивать только начало записи.
+            message = line.split(b" ", 2)[-1]
+            if message.startswith("[poll] Telegram отклонил getUpdates:".encode()):
+                raise RuntimeError("Telegram отклонил получение сообщений")
+            # Предыдущий образ при первом откате ещё не умеет сообщать о getUpdates.
+            if (ready is None and message.startswith("Бот запущен (admin=".encode())
+                    and (message.endswith(b" getUpdates OK") or tag == "rollback")):
                 ready = time.monotonic()
-        elif time.monotonic() - ready >= 10:
+        if ready is not None and time.monotonic() - ready >= 10:
             return
         time.sleep(2)
-    raise RuntimeError("бот не запустился за 90 секунд")
+    raise RuntimeError("бот не подтвердил запуск за 150 секунд")
 
 
 def rollback(old):

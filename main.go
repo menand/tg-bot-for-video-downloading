@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,8 @@ var (
 	envAssignment     = regexp.MustCompile(`^(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*(?:=|:\s+)(.*)$`)
 	envComment        = regexp.MustCompile(`[ \t]+#.*$`)
 	instagramPostPath = regexp.MustCompile(`^/(p|reel|tv)/[A-Za-z0-9_-]+/?$`)
+	vkOwnerID         = regexp.MustCompile(`^-?[1-9][0-9]*$`)
+	vkVideoID         = regexp.MustCompile(`^[1-9][0-9]*$`)
 	formatIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,128}$`)
 	// страница-агрегатор Яндекс.Видео: сам yt-dlp её не разбирает (его
 	// экстрактор отстал от вёрстки) — источник достаём со страницы сами
@@ -67,6 +70,7 @@ var (
 	perChatMu     sync.Mutex
 	perChatActive = map[int64]struct{}{}
 	chatPauses    = map[int64]time.Time{}
+	busyReplies   = map[int64]time.Time{}
 
 	allowedUserIDs map[int64]struct{} // пусто — скачивание доступно всем
 )
@@ -163,6 +167,7 @@ var sendSem = make(chan struct{}, 1)
 
 var errVideoTooLarge = errors.New("видео превышает 50 MB")
 var errInvalidVideo = errors.New("файл повреждён или не содержит видеодорожки")
+var errDeliveryUnknown = errors.New("Telegram не подтвердил доставку файла")
 
 type ytDlpUserError struct{ msg string }
 
@@ -328,6 +333,9 @@ func acquireChatSlot(chatID int64) (acquired, paused bool) {
 	if _, ok := chatPauses[chatID]; ok {
 		return false, true
 	}
+	if time.Now().Before(busyReplies[chatID]) {
+		return false, true
+	}
 	if _, ok := perChatActive[chatID]; ok {
 		return false, false
 	}
@@ -349,6 +357,36 @@ func releaseChatSlot(chatID int64) {
 	perChatMu.Lock()
 	delete(perChatActive, chatID)
 	perChatMu.Unlock()
+}
+
+// Одно предупреждение на чат. Пауза принадлежит предупреждению и переживает завершение скачивания.
+func sendBusy(ctx context.Context, b *bot.Bot, chatID int64, text string) {
+	perChatMu.Lock()
+	_, sending := busyReplies[chatID]
+	_, paused := chatPauses[chatID]
+	if sending || paused {
+		perChatMu.Unlock()
+		return
+	}
+	busyReplies[chatID] = time.Time{}
+	perChatMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, err := b.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: text})
+	clearBusy := func() {
+		perChatMu.Lock()
+		delete(busyReplies, chatID)
+		perChatMu.Unlock()
+	}
+	if wait := floodDelay(err); wait > 0 {
+		perChatMu.Lock()
+		busyReplies[chatID] = time.Now().Add(wait)
+		perChatMu.Unlock()
+		time.AfterFunc(wait, clearBusy)
+	} else {
+		clearBusy()
+	}
 }
 
 func removeDownloadDir(dir string) {
@@ -389,7 +427,36 @@ func cleanupOrphanTempDirs() error {
 	return nil
 }
 
-func botOptions() []bot.Option {
+type telegramClient struct {
+	bot.HttpClient
+	// Только последовательные запросы getUpdates обращаются к этому полю.
+	onReady func()
+}
+
+func (c *telegramClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.HttpClient.Do(req)
+	if err != nil || !strings.HasSuffix(req.URL.Path, "/getUpdates") || c.onReady == nil || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	// Возвращаем ответ библиотеке целиком, не подтверждая и не пропуская обновления.
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	var reply struct {
+		OK     bool
+		Result []json.RawMessage
+	}
+	if json.Unmarshal(data, &reply) == nil && reply.OK && reply.Result != nil {
+		c.onReady()
+		c.onReady = nil
+	}
+	return resp, nil
+}
+
+func botOptions(ytVer string) []bot.Option {
 	opts := []bot.Option{
 		bot.WithDefaultHandler(defaultHandler),
 		bot.WithWorkers(10),
@@ -398,7 +465,19 @@ func botOptions() []bot.Option {
 		// Дефолтный HTTP-клиент библиотеки имеет таймаут 1 минута — аплоад 50 МБ
 		// на слабом канале VPS в него не укладывается. pollTimeout оставляем
 		// дефолтным (long-poll getUpdates ~59с), клиенту даём запас на отправку.
-		bot.WithHTTPClient(time.Minute, &http.Client{Timeout: 5 * time.Minute}),
+		bot.WithHTTPClient(time.Minute, &telegramClient{
+			HttpClient: &http.Client{Timeout: 5 * time.Minute},
+			onReady: func() {
+				log.Printf("Бот запущен (admin=%d, yt-dlp=%s) getUpdates OK", adminChatID, ytVer)
+			},
+		}),
+		bot.WithErrorsHandler(func(err error) {
+			if errors.Is(err, bot.ErrorUnauthorized) || errors.Is(err, bot.ErrorConflict) {
+				log.Printf("[poll] Telegram отклонил getUpdates: %v", err)
+				return
+			}
+			log.Printf("[TGBOT] [ERROR] %v", err)
+		}),
 	}
 
 	if os.Getenv("BOT_DEBUG") == "1" {
@@ -460,7 +539,7 @@ func main() {
 	defer cancel()
 	shutdownFunc = cancel
 
-	b, err := bot.New(token, botOptions()...)
+	b, err := bot.New(token, botOptions(ytVer)...)
 	if err != nil {
 		log.Fatalf("Ошибка создания бота: %v", err)
 	}
@@ -487,7 +566,7 @@ func startBot(ctx context.Context, b *bot.Bot, ytVer string) {
 		noticeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 		_, err := b.SendMessage(noticeCtx, &bot.SendMessageParams{
 			ChatID: adminChatID,
-			Text:   fmt.Sprintf("Бот запущен\nyt-dlp: %s", ytVer),
+			Text:   fmt.Sprintf("Бот запускается\nyt-dlp: %s", ytVer),
 		})
 		stop()
 		if err != nil {
@@ -498,7 +577,6 @@ func startBot(ctx context.Context, b *bot.Bot, ytVer string) {
 		return
 	}
 	startTime = time.Now()
-	log.Printf("Бот запущен (admin=%d, yt-dlp=%s)", adminChatID, ytVer)
 	b.Start(ctx)
 
 	log.Println("Бот остановлен")
@@ -784,7 +862,7 @@ func retryOnTransient(ctx context.Context, attempts int, fn func() error) error 
 				wait = time.Duration(tmr.RetryAfter) * time.Second
 			}
 			log.Printf("[retry] %d/%d: flood wait %s", i+1, attempts, wait)
-		} else if !isTransientErr(err) {
+		} else if errors.Is(err, errDeliveryUnknown) || !isTransientErr(err) {
 			return err
 		} else {
 			log.Printf("[retry] %d/%d после транзиентной ошибки: %v", i+1, attempts, err)
@@ -870,17 +948,57 @@ func notifyOwner(ctx context.Context, b *bot.Bot, uid int64, text string) {
 	sendTextWithRetry(ctx, b, adminChatID, text)
 }
 
+func chatPauseUntil(chatID int64) time.Time {
+	perChatMu.Lock()
+	defer perChatMu.Unlock()
+	until := chatPauses[chatID]
+	if busy := busyReplies[chatID]; busy.After(until) {
+		return busy
+	}
+	return until
+}
+
+func waitForSend(ctx context.Context, until time.Time) error {
+	wait := time.Until(until)
+	if wait <= 0 {
+		return nil
+	}
+	if wait > time.Minute {
+		return &bot.TooManyRequestsError{
+			Message:    "Telegram ограничил отправку",
+			RetryAfter: int((wait + time.Second - 1) / time.Second),
+		}
+	}
+	select {
+	case <-time.After(wait):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string, result *downloadResult) error {
 	filename := filepath.Base(result.filePath)
 
 	asDocument := false
 	send := func() error {
-		select {
-		case sendSem <- struct{}{}:
-			defer func() { <-sendSem }()
-		case <-ctx.Done():
-			return ctx.Err()
+		for {
+			select {
+			case sendSem <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			// Пока файл ждал слот, предупреждение о занятости могло получить 429.
+			until := chatPauseUntil(chatID)
+			if !time.Now().Before(until) {
+				break
+			}
+			<-sendSem
+			if err := waitForSend(ctx, until); err != nil {
+				return err
+			}
 		}
+		defer func() { <-sendSem }()
 		f, err := os.Open(result.filePath)
 		if err != nil {
 			return err
@@ -904,6 +1022,16 @@ func sendVideoFile(ctx context.Context, b *bot.Bot, chatID int64, caption string
 		}
 		if wait := floodDelay(err); wait > 0 {
 			setChatPause(chatID, time.Now().Add(wait))
+		} else if err != nil && ctx.Err() == nil {
+			// Если сервер принял файл, а ответ потерялся, повтор создаст дубликат.
+			var op *net.OpError
+			if errors.As(err, &op) && op.Op == "dial" {
+				return err
+			}
+			if strings.HasPrefix(err.Error(), "error do request") || strings.HasPrefix(err.Error(), "error read response") ||
+				strings.HasPrefix(err.Error(), "error decode response") {
+				return fmt.Errorf("%w: %w", errDeliveryUnknown, err)
+			}
 		}
 		return err
 	}
@@ -952,15 +1080,18 @@ func notifyAfterFlood(ctx context.Context, b *bot.Bot, chatID int64, status *mod
 	// После последнего 429 выдерживаем паузу, даже если больше не отправляем.
 	const maxAttempts = 3
 	for attempt := 1; ; attempt++ {
-		perChatMu.Lock()
-		until := chatPauses[chatID]
-		perChatMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Until(until)):
+		for {
+			wait := time.Until(chatPauseUntil(chatID))
+			if wait <= 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
 		}
-		if attempt > maxAttempts {
+		if attempt > maxAttempts || ctx.Err() != nil {
 			return
 		}
 		err := send()
@@ -982,22 +1113,24 @@ func notifyAfterFlood(ctx context.Context, b *bot.Bot, chatID int64, status *mod
 }
 
 func deleteStatus(ctx context.Context, b *bot.Bot, chatID int64, messageID int) {
-	remove := func() error {
+	var remove func(bool)
+	remove = func(retry bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		// Пока таймер ждал, другой запрос мог продлить паузу в этом чате.
+		if wait := time.Until(chatPauseUntil(chatID)); wait > 0 {
+			time.AfterFunc(wait, func() { remove(retry) })
+			return
+		}
 		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		_, err := b.DeleteMessage(timeout, &bot.DeleteMessageParams{ChatID: chatID, MessageID: messageID})
-		return err
-	}
-	wait := floodDelay(remove())
-	if wait == 0 {
-		return
-	}
-	// Не держим файл, слот и обработчик до конца ограничения Telegram.
-	time.AfterFunc(wait, func() {
-		if ctx.Err() == nil {
-			remove()
+		if wait := floodDelay(err); retry && wait > 0 {
+			time.AfterFunc(wait, func() { remove(false) })
 		}
-	})
+	}
+	remove(true)
 }
 
 func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, requester, url string) {
@@ -1006,7 +1139,7 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 			return
 		}
 		log.Printf("[download] отклонён: per-chat limit (chatID=%d, url=%s)", chatID, url)
-		sendTextWithRetry(ctx, b, chatID, "У тебя уже идёт скачивание, дождись его завершения.")
+		sendBusy(ctx, b, chatID, "У тебя уже идёт скачивание, дождись его завершения.")
 		return
 	}
 	select {
@@ -1014,7 +1147,7 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 	default:
 		releaseChatSlot(chatID)
 		log.Printf("[download] отклонён: semaphore полон (url=%s)", url)
-		sendTextWithRetry(ctx, b, chatID, "Слишком много одновременных скачиваний, попробуй позже.")
+		sendBusy(ctx, b, chatID, "Слишком много одновременных скачиваний, попробуй позже.")
 		return
 	}
 	var statusMsg *models.Message
@@ -1069,10 +1202,17 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 			return
 		}
 		if errors.Is(statusErr, bot.ErrorForbidden) || errors.Is(statusErr, bot.ErrorUnauthorized) {
+			notification = downloadFailNotifyText(requester, url, "Telegram отклонил сообщение о начале скачивания: "+statusErr.Error())
 			return
 		}
 	}
+	checkChatPause := func() {
+		if until := chatPauseUntil(chatID); until.After(resumeAt) {
+			resumeAt = until
+		}
+	}
 	setStatus := func(text string) {
+		checkChatPause()
 		if statusMsg == nil || time.Now().Before(resumeAt) {
 			return
 		}
@@ -1089,20 +1229,12 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 	}
 	// Пока yt-dlp работает, пауза Telegram может истечь сама.
 	readyToSend := func() bool {
-		wait := time.Until(resumeAt)
-		if wait <= 0 {
-			resumeAt = time.Time{}
-			return true
+		checkChatPause()
+		if waitForSend(ctx, resumeAt) != nil {
+			return false
 		}
-		if wait <= time.Minute {
-			select {
-			case <-time.After(wait):
-				resumeAt = time.Time{}
-				return true
-			case <-ctx.Done():
-			}
-		}
-		return false
+		resumeAt = time.Time{}
+		return true
 	}
 
 	// Медленный Telegram не должен останавливать чтение stdout и stderr загрузчика.
@@ -1217,6 +1349,10 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 		log.Printf("[send] отправка не удалась: url=%s err=%v", url, err)
 		if wait := floodDelay(err); wait > 0 {
 			resumeAt = time.Now().Add(wait)
+			return
+		}
+		if errors.Is(err, errDeliveryUnknown) {
+			reportFailure("Telegram не подтвердил доставку. Если файл не появился в чате, пришли ссылку ещё раз.", errDeliveryUnknown.Error())
 			return
 		}
 		reportFailure("Скачал файл, но не получилось отправить.", "скачал, но не удалось отправить файл")
@@ -1459,6 +1595,13 @@ watch:
 
 var playerRe = regexp.MustCompile(`(?i)(?:<iframe\b[^>]*?\s+src\s*=\s*|["']embedUrl["']\s*:\s*)["']([^"'<>]+)["']`)
 
+func vkSourceURL(oid, id string) string {
+	if !vkOwnerID.MatchString(oid) || !vkVideoID.MatchString(id) {
+		return ""
+	}
+	return "https://vkvideo.ru/video" + oid + "_" + id
+}
+
 // sourcePatterns — известные встраиваемые плееры страниц-агрегаторов:
 // первое совпадение выигрывает, от точных «плеерных» якорей к запасным
 var sourcePatterns = []struct {
@@ -1469,17 +1612,14 @@ var sourcePatterns = []struct {
 		// VK Видео: параметры embed-плеера video_ext.php в любом порядке
 		regexp.MustCompile(`vk(?:video)?\.(?:ru|com)/video_ext\.php\?([^"'\s<\\]+)`),
 		func(m []string) string {
-			vals, _ := url.ParseQuery(strings.ReplaceAll(m[1], "&amp;", "&"))
-			oid, id := vals.Get("oid"), vals.Get("id")
-			if oid == "" || id == "" {
-				return ""
-			}
-			return "https://vkvideo.ru/video" + oid + "_" + id
+			query, _, _ := strings.Cut(m[1], "#")
+			vals, _ := url.ParseQuery(strings.ReplaceAll(query, "&amp;", "&"))
+			return vkSourceURL(vals.Get("oid"), vals.Get("id"))
 		},
 	},
 	{
-		regexp.MustCompile(`vk(?:video)?\.(?:ru|com)/video(-?\d+)_(\d+)`),
-		func(m []string) string { return "https://vkvideo.ru/video" + m[1] + "_" + m[2] },
+		regexp.MustCompile(`vk(?:video)?\.(?:ru|com)/video(-?\d+)_(\d+)(?:$|[/?#&"'\s<>\\])`),
+		func(m []string) string { return vkSourceURL(m[1], m[2]) },
 	},
 	{
 		regexp.MustCompile(`rutube\.ru/video/([0-9a-f]{32})`),
@@ -1779,7 +1919,7 @@ func ytDlpArgs(dir, sortKey string, preferMuxed bool, excluded string) []string 
 		formatSelector = muxed + "/" + split + "/" + fallback
 	}
 	if excluded != "" {
-		formatSelector = strings.NewReplacer("bv", "bv"+excluded, "best", "best"+excluded).Replace(formatSelector)
+		formatSelector = strings.NewReplacer("bv", "bv"+excluded, "ba", "ba"+excluded, "best", "best"+excluded).Replace(formatSelector)
 	}
 
 	return []string{
@@ -1787,11 +1927,12 @@ func ytDlpArgs(dir, sortKey string, preferMuxed bool, excluded string) []string 
 		"-f", formatSelector,
 		"-S", sortKey,
 		"--merge-output-format", "mp4",
+		"--keep-video", // После быстрой склейки нужны размеры обеих исходных дорожек.
 		"--max-filesize", "50M",
 		"--abort-on-unavailable-fragments",
 		"--concurrent-fragments", strconv.Itoa(maxConcurrentFragments),
 		"--print-to-file", "after_move:%(.{filepath,duration,width,height})j", filepath.Join(dir, "result.json"),
-		"--print-to-file", "before_dl:%(requested_formats.0.format_id,format_id)s\n%(formats.1.format_id|)s", filepath.Join(dir, "format.txt"),
+		"--print-to-file", "before_dl:%(requested_formats.0.format_id,format_id)s\n%(formats.1.format_id|)s\n%(requested_formats.1.format_id|)s", filepath.Join(dir, "format.txt"),
 		"-o", outPath,
 		"--no-warnings",
 		"--newline",
@@ -1814,7 +1955,9 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 	var rejected error
 	var excluded string
 	var dir string
-	for i, sortKey := range sortKeys {
+	audioRetried := false
+	for i := 0; i < len(sortKeys); i++ {
+		sortKey := sortKeys[i]
 		if ctx.Err() != nil {
 			break
 		}
@@ -1845,6 +1988,18 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 				}
 			}
 			if resultErr == nil {
+				// В отдельном каталоге этой попытки оставляем только проверенный файл.
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					log.Printf("[yt-dlp] не удалось прочитать каталог %s: %v", dir, err)
+				}
+				for _, entry := range entries {
+					if entry.Name() != filepath.Base(r.filePath) && entry.Type().IsRegular() {
+						if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+							log.Printf("[yt-dlp] не удалось удалить временный файл %s: %v", entry.Name(), err)
+						}
+					}
+				}
 				log.Printf("[yt-dlp] попытка %d успех: url=%s sort=%s file=%s size=%s", i+1, url, sortKey, filepath.Base(r.filePath), formatFileSize(size))
 				return r, nil
 			}
@@ -1856,11 +2011,21 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		lastErr = err
 		if errors.Is(err, errVideoTooLarge) || errors.Is(err, errInvalidVideo) {
 			rejected = err
-			// До скачивания yt-dlp пишет ID видео и признак наличия других форматов.
+			// До скачивания yt-dlp пишет ID видео, признак альтернатив и ID отдельного звука.
 			if data, readErr := os.ReadFile(filepath.Join(dir, "format.txt")); readErr == nil {
-				id, second, ok := strings.Cut(string(data), "\n")
-				if ok && id != "" && strings.TrimSpace(second) == "" {
+				id, rest, ok := strings.Cut(string(data), "\n")
+				second, audio, _ := strings.Cut(rest, "\n")
+				if ok && id != "" && second == "" {
 					break
+				}
+				audio = strings.TrimSpace(audio)
+				if errors.Is(err, errVideoTooLarge) && formatIDPattern.MatchString(audio) && shouldRetryAudio(dir, id, audio) {
+					id = audio
+					// Один дополнительный повтор не вытесняет следующее качество.
+					if !audioRetried {
+						sortKeys = slices.Insert(sortKeys, i+1, sortKey)
+						audioRetried = true
+					}
 				}
 				if formatIDPattern.MatchString(id) {
 					excluded += `[format_id!="` + id + `"]`
@@ -1871,11 +2036,10 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		var ytErr *ytDlpUserError
 		if errors.As(err, &ytErr) {
 			msg := strings.ToLower(ytErr.msg)
-			if rejected != nil && strings.Contains(msg, "requested format is not available") {
-				lastErr = rejected
-				break
-			}
-			if !strings.Contains(msg, "format") && !strings.Contains(msg, "postprocessing") {
+			if !strings.HasPrefix(msg, "postprocessing:") {
+				if rejected != nil && strings.Contains(msg, "requested format is not available") {
+					lastErr = rejected
+				}
 				break
 			}
 		}
@@ -1888,6 +2052,32 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		return nil, err
 	}
 	return nil, lastErr
+}
+
+// yt-dlp оставляет готовую дорожку в файле <название>.f<ID>.<расширение>.
+func shouldRetryAudio(dir, video, audio string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, entry := range entries {
+		name := entry.Name()
+		base := strings.TrimSuffix(name, filepath.Ext(name))
+		if strings.HasSuffix(base, ".f"+audio) {
+			// Если обе дорожки укладываются в лимит, слишком большим мог оказаться результат склейки.
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Size() <= maxFileSize {
+				return false
+			}
+		}
+		if strings.HasSuffix(base, ".f"+video) {
+			// При неизвестной длине ответа yt-dlp может успеть начать звук до проверки размера.
+			info, err := entry.Info()
+			found = err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxFileSize
+		}
+	}
+	return found
 }
 
 // truncateUTF8 обрезает строку до max байт, не разрывая UTF-8 символ

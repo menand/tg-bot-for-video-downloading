@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,9 +31,7 @@ func TestMissingFragment(t *testing.T) {
 	}
 	s := httptest.NewServer(http.FileServer(http.Dir(dir)))
 	defer s.Close()
-	old := downloadDir
-	downloadDir = t.TempDir()
-	t.Cleanup(func() { downloadDir = old })
+	useTempDownloadDir(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	url := s.URL + "/list.m3u8"
@@ -72,9 +71,7 @@ func TestUnknownContentLength(t *testing.T) {
 	defer s.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	old := downloadDir
-	downloadDir = t.TempDir()
-	t.Cleanup(func() { downloadDir = old })
+	useTempDownloadDir(t)
 	_, err := downloadVideoFormats(ctx, s.URL+"/video.mp4", nil, "")
 	if !errors.Is(err, errVideoTooLarge) || ctx.Err() != nil {
 		t.Fatalf("не остановлена загрузка: %v", err)
@@ -90,9 +87,7 @@ func TestInvalidVideo(t *testing.T) {
 		fmt.Fprint(w, "invalid video data")
 	}))
 	defer s.Close()
-	old := downloadDir
-	downloadDir = t.TempDir()
-	t.Cleanup(func() { downloadDir = old })
+	useTempDownloadDir(t)
 	r, err := downloadVideoFormats(t.Context(), s.URL+"/small.mp4", nil, "")
 	if r != nil || !errors.Is(err, errInvalidVideo) {
 		t.Fatalf("повреждённое видео: %+v %v", r, err)
@@ -180,27 +175,58 @@ func TestSplitFormatLadder(t *testing.T) {
 	const manifest = `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1S">
 <Period duration="PT1S">
 <AdaptationSet mimeType="video/mp4" codecs="avc1.42c01e">
-<Representation id="large" width="640" height="360" bandwidth="600000"><BaseURL>large.mp4</BaseURL></Representation>
+%s
 <Representation id="small" width="320" height="240" bandwidth="200000"><BaseURL>video.mp4</BaseURL></Representation>
 </AdaptationSet>
 <AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">
+%s
 <Representation id="audio" bandwidth="64000"><BaseURL>audio.m4a</BaseURL></Representation>
 </AdaptationSet>
 </Period></MPD>`
-	old := downloadDir
-	downloadDir = t.TempDir()
-	t.Cleanup(func() { downloadDir = old })
-	for _, name := range []string{"превышение размера", "повреждённое видео"} {
-		t.Run(name, func(t *testing.T) {
+	useTempDownloadDir(t)
+	const bigVideo = `<Representation id="large" width="640" height="360" bandwidth="600000"><BaseURL>large.mp4</BaseURL></Representation>`
+	const bigAudio = `<Representation id="high" bandwidth="192000"><BaseURL>large.mp4</BaseURL></Representation>`
+	for _, tc := range []struct {
+		name, video, audio   string
+		wantVideo, wantAudio int32
+	}{
+		{"превышение размера", bigVideo, "", 1, 2},
+		{"повреждённое видео", bigVideo, "", 1, 2},
+		{"слишком большой звук", "", bigAudio, 2, 1},
+		{"звук без Content-Length", "", bigAudio, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Настоящая дорожка, которую ffmpeg может склеить между проверками размера.
+			high := filepath.Join(dir, "high.m4a")
+			if tc.name == "звук без Content-Length" {
+				cmd := exec.CommandContext(t.Context(), "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+					"anoisesrc=d=110:r=192000:seed=1", "-c:a", "alac", high)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("создание звука: %v %s", err, out)
+				}
+			}
 			var large, small, audio atomic.Int32
+			mpd := fmt.Sprintf(manifest, tc.video, tc.audio)
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/list.mpd":
 					w.Header().Set("Content-Type", "application/dash+xml")
-					fmt.Fprint(w, manifest)
+					fmt.Fprint(w, mpd)
 				case "/large.mp4":
 					large.Add(1)
-					if name == "превышение размера" {
+					if tc.name == "звук без Content-Length" {
+						f, err := os.Open(high)
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						defer f.Close()
+						w.Header().Set("Content-Type", "audio/mp4")
+						w.(http.Flusher).Flush()
+						io.Copy(w, f)
+						return
+					}
+					if tc.name != "повреждённое видео" {
 						w.Header().Set("Content-Length", fmt.Sprint(maxFileSize+1))
 						w.WriteHeader(http.StatusOK)
 						return
@@ -221,8 +247,12 @@ func TestSplitFormatLadder(t *testing.T) {
 			defer cancel()
 			r, err := downloadVideoFormats(ctx, s.URL+"/list.mpd", nil, "")
 			t.Logf("дорожки: большая %d, маленькая %d, звук %d", large.Load(), small.Load(), audio.Load())
-			if err != nil || r.height != 240 || large.Load() != 1 || small.Load() != 1 || audio.Load() != 2 {
+			if err != nil || r.height != 240 || large.Load() != 1 || small.Load() != tc.wantVideo || audio.Load() != tc.wantAudio {
 				t.Fatalf("результат: %+v %v", r, err)
+			}
+			files, err := os.ReadDir(filepath.Dir(r.filePath))
+			if err != nil || len(files) != 1 || files[0].Name() != filepath.Base(r.filePath) {
+				t.Fatalf("перед отправкой должен остаться только готовый файл: %v, %v", files, err)
 			}
 			removeDownloadDir(filepath.Dir(r.filePath))
 		})
