@@ -14,6 +14,7 @@ from urllib.request import urlopen
 PROJECT = Path.cwd().name
 IMAGE = PROJECT + "-bot"
 PENDING = Path(".git/video-deploy.pending")
+FAILED = Path(".git/video-deploy.failed")
 COMPOSE = ["docker", "compose", "-p", PROJECT, "-f", "-"]
 
 
@@ -71,8 +72,9 @@ def start(spec, tag):
     raise RuntimeError("бот не подтвердил запуск за 150 секунд")
 
 
-def rollback(old, reason):
-    start(Path("docker-compose.yml").read_bytes(), "rollback")
+def rollback(old, new, reason):
+    start(subprocess.check_output(["git", "show", old + ":docker-compose.yml"]), "rollback")
+    FAILED.write_text(new)
     PENDING.unlink()
     notify(f"↩️ Видеобот. {reason}. Выполнен откат на {old[:8]}, запуск проверен.")
 
@@ -80,21 +82,29 @@ def rollback(old, reason):
 def deploy():
     stage = "проверка репозитория"
     try:
-        if run("git", "branch", "--show-current") != "main" or run("git", "status", "--porcelain"):
-            raise RuntimeError("нужна чистая ветка main")
+        if run("git", "branch", "--show-current") != "main":
+            raise RuntimeError("нужна ветка main")
         old = run("git", "rev-parse", "HEAD")
         # Восстановление после прерывания между заменой контейнера и записью HEAD.
         if PENDING.exists():
-            if PENDING.read_text() != old:
+            # Прежний скрипт сохранял только SHA новой версии.
+            previous, _, pending = PENDING.read_text().rpartition(" ")
+            if pending != old:
                 stage = "откат после прерванного обновления"
-                rollback(old, "Предыдущее обновление прервано")
+                if previous and previous != old:
+                    raise RuntimeError("HEAD изменился, требуется ручная проверка")
+                rollback(old, pending, "Предыдущее обновление прервано")
                 return 1
             PENDING.unlink()
+        if run("git", "status", "--porcelain"):
+            raise RuntimeError("нужна чистая ветка main")
 
         stage = "проверка GitHub"
         run("git", "fetch", "--quiet", "origin", "main")
         new = run("git", "rev-parse", "FETCH_HEAD")
         if new == old:
+            return 0
+        if FAILED.exists() and FAILED.read_text() == new and time.time() - FAILED.stat().st_mtime < 3600:
             return 0
         run("git", "merge-base", "--is-ancestor", old, new)
         if run("git", "ls-tree", "--name-only", new, "--", ".env", "data"):
@@ -111,7 +121,9 @@ def deploy():
         cid = run("docker", "compose", "-p", PROJECT, "ps", "-q", "bot")
         previous = run("docker", "inspect", "-f", "{{.Image}}", cid)
         run("docker", "tag", previous, IMAGE + ":rollback")
-        PENDING.write_text(new)
+        tmp = PENDING.with_suffix(".tmp")
+        tmp.write_text(f"{old} {new}")
+        tmp.replace(PENDING)
         stage = f"запуск {new[:8]}"
         try:
             start(spec, "candidate")
@@ -124,7 +136,7 @@ def deploy():
             if isinstance(err, RuntimeError):
                 reason += f" ({err})"
             stage = f"откат на {old[:8]} после ошибки на этапе «{stage}». Требуется ручная проверка"
-            rollback(old, reason)
+            rollback(old, new, reason)
             return 1
         PENDING.unlink()
         notify(f"✅ Видеобот обновлён {old[:8]} → {new[:8]}. Тесты и запуск прошли успешно.")

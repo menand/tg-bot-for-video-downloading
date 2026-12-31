@@ -62,21 +62,30 @@ services:
             assert deploy.deploy() == 1 and current() and current() != first
             assert deploy.run("git", "rev-parse", "HEAD") == old and "откат" in messages[-1]
             assert len(messages) == 2 and "запуск" in messages[-1]
+            restored = current()
+            assert deploy.deploy() == 0 and current() == restored and len(messages) == 2
+            with patch.object(deploy.time, "time", return_value=deploy.FAILED.stat().st_mtime + 3600):
+                assert deploy.deploy() == 1 and current() != restored and "откат" in messages[-1]
             # Конфликт после готовности должен вызвать откат даже при быстром росте журнала.
             conflict = "sleep 3; echo 2026/12/31 12:00:03.000000 [poll] Telegram отклонил getUpdates: conflict; seq 1 300; "
             commit(source, good.replace("exec sleep", conflict + "exec sleep"))
             assert deploy.deploy() == 1 and deploy.run("git", "rev-parse", "HEAD") == old
-            assert len(messages) == 3 and "откат" in messages[-1] and "Telegram" in messages[-1] and current()
+            assert len(messages) == 4 and "откат" in messages[-1] and "Telegram" in messages[-1] and current()
             # Контейнер заменён, но обновить HEAD не успели. Первая попытка отката не удалась.
             pending = deploy.run("git", "-C", str(source), "rev-parse", "HEAD")
-            deploy.PENDING.write_text(pending)
+            deploy.PENDING.write_text(f"{old} {pending}")
             deploy.run("docker", "tag", image + ":candidate", image)
             deploy.run(*compose, "up", "-d", "--no-build", "--force-recreate", "bot")
             before = current()
+            spec = Path("docker-compose.yml")
+            original_spec = spec.read_bytes()
+            spec.write_text("незавершённое слияние")
             with patch.object(deploy, "start", side_effect=RuntimeError("сбой запуска")):
-                assert deploy.deploy() == 1 and deploy.PENDING.read_text() == pending
-            assert before and current() == before
+                assert deploy.deploy() == 1 and deploy.PENDING.read_text() == f"{old} {pending}"
+            assert before
             assert deploy.deploy() == 1 and not deploy.PENDING.exists()
+            assert spec.read_text() == "незавершённое слияние"
+            spec.write_bytes(original_spec)
             assert current() and current() != before and deploy.run("git", "rev-parse", "HEAD") == old
             assert deploy.run("docker", "inspect", "-f", "{{.Image}}", current()) == deploy.run(
                 "docker", "image", "inspect", "-f", "{{.Id}}", image + ":rollback")
@@ -85,7 +94,7 @@ services:
             assert deploy.deploy() == 0 and deploy.run("git", "rev-parse", "HEAD") == new
             assert new[:8] in messages[-1] and not deploy.PENDING.exists()
             last = current()
-            assert deploy.deploy() == 0 and current() == last and len(messages) == 6
+            assert deploy.deploy() == 0 and current() == last and len(messages) == 7
             # Прерывание после записи HEAD уже не требует отката.
             deploy.PENDING.write_text(new)
             assert deploy.deploy() == 0 and not deploy.PENDING.exists() and current() == last

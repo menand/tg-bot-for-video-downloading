@@ -47,7 +47,7 @@ const (
 )
 
 var (
-	urlRegex          = regexp.MustCompile(`https?://[^\s\v\p{Z}\x85]+`)
+	urlRegex          = regexp.MustCompile(`(?i)https?://[^\s\v\p{Z}\x85]+`)
 	envAssignment     = regexp.MustCompile(`^(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*(?:=|:\s+)(.*)$`)
 	envComment        = regexp.MustCompile(`[ \t]+#.*$`)
 	instagramPostPath = regexp.MustCompile(`^/(p|reel|tv)/[A-Za-z0-9_-]+/?$`)
@@ -329,13 +329,18 @@ func userAllowed(userID int64) bool {
 	return ok
 }
 
+// После освобождения чата запись защищает отложенное уведомление до конца отправки.
+func chatPausedLocked(chatID int64) bool {
+	until, pending := chatPauses[chatID]
+	_, active := perChatActive[chatID]
+	now := time.Now()
+	return pending && !active || now.Before(until) || now.Before(timedPauses[chatID])
+}
+
 func acquireChatSlot(chatID int64) (acquired, paused bool) {
 	perChatMu.Lock()
 	defer perChatMu.Unlock()
-	if _, ok := chatPauses[chatID]; ok {
-		return false, true
-	}
-	if time.Now().Before(timedPauses[chatID]) {
+	if chatPausedLocked(chatID) {
 		return false, true
 	}
 	if _, ok := perChatActive[chatID]; ok {
@@ -382,8 +387,7 @@ func pauseChatFor(chatID int64, wait time.Duration) {
 func sendBusy(ctx context.Context, b *bot.Bot, chatID int64, text string) {
 	perChatMu.Lock()
 	_, sending := busyReplies[chatID]
-	_, paused := chatPauses[chatID]
-	if sending || paused || time.Now().Before(timedPauses[chatID]) {
+	if sending || chatPausedLocked(chatID) {
 		perChatMu.Unlock()
 		return
 	}
@@ -793,14 +797,13 @@ func ytDlpVersion(parent context.Context, timeout time.Duration) string {
 	return strings.TrimSpace(string(out))
 }
 
-func formatUptimeShort(d time.Duration) string {
+func durationParts(d time.Duration) (hours, minutes, seconds time.Duration) {
 	d = d.Round(time.Second)
-	h := d / time.Hour
-	d -= h * time.Hour
-	m := d / time.Minute
-	d -= m * time.Minute
-	s := d / time.Second
+	return d / time.Hour, d / time.Minute % 60, d / time.Second % 60
+}
 
+func formatUptimeShort(d time.Duration) string {
+	h, m, s := durationParts(d)
 	if h > 0 {
 		return fmt.Sprintf("%dч %dм", h, m)
 	}
@@ -811,13 +814,24 @@ func formatUptimeShort(d time.Duration) string {
 }
 
 func extractFirstURL(text string) string {
-	raw := strings.TrimRight(urlRegex.FindString(text), ".,;:!?")
+	match := urlRegex.FindStringIndex(text)
+	if match == nil {
+		return ""
+	}
+	raw := strings.TrimRight(text[match[0]:match[1]], ".,;:!?")
+	for _, pair := range [][2]string{{"«", "»"}, {"“", "”"}, {"„", "“"}, {"\"", "\""}, {"'", "'"}} {
+		if strings.HasSuffix(text[:match[0]], pair[0]) {
+			raw = strings.TrimSuffix(raw, pair[1])
+			break
+		}
+	}
 	extra := strings.Count(raw, ")") - strings.Count(raw, "(")
 	for extra > 0 && strings.HasSuffix(raw, ")") {
 		raw = strings.TrimRight(raw[:len(raw)-1], ".,;:!?")
 		extra--
 	}
-	return raw
+	scheme, rest, _ := strings.Cut(raw, ":")
+	return strings.ToLower(scheme) + ":" + rest
 }
 
 func isTransientErr(err error) bool {
@@ -1237,7 +1251,10 @@ func handleVideoURL(ctx context.Context, b *bot.Bot, chatID int64, uid int64, re
 			resumeAt = time.Now().Add(wait)
 			return
 		}
-		if errors.Is(statusErr, bot.ErrorForbidden) || errors.Is(statusErr, bot.ErrorUnauthorized) {
+		var migrate *bot.MigrateError
+		if errors.Is(statusErr, bot.ErrorForbidden) || errors.Is(statusErr, bot.ErrorUnauthorized) ||
+			errors.As(statusErr, &migrate) || errors.Is(statusErr, bot.ErrorBadRequest) &&
+			strings.Contains(strings.ToLower(statusErr.Error()), "chat not found") {
 			notification = downloadFailNotifyText(requester, url, "Telegram отклонил сообщение о начале скачивания: "+statusErr.Error())
 			return
 		}
@@ -1421,13 +1438,7 @@ func formatFileSize(bytes int64) string {
 }
 
 func formatDuration(d time.Duration) string {
-	d = d.Round(time.Second)
-	h := d / time.Hour
-	d -= h * time.Hour
-	m := d / time.Minute
-	d -= m * time.Minute
-	s := d / time.Second
-
+	h, m, s := durationParts(d)
 	if h > 0 {
 		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
 	}
@@ -1441,11 +1452,20 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-select_streams", "V:0",
-		"-count_packets", "-read_intervals", "%+#1",
+		"-count_packets",
 		"-show_entries", "stream=codec_type,nb_read_packets:format=duration",
 		"-show_error", "-of", "json", result.filePath,
 	)
+	// При обрыве потока ffprobe может завершиться успешно и сообщить об ошибке только в stderr.
+	var truncated bool
+	diagnostics := &lineWriter{emit: func(line string) {
+		if strings.Contains(line, "partial file") || strings.Contains(line, "File ended prematurely") {
+			truncated = true
+		}
+	}}
+	cmd.Stderr = diagnostics
 	output, err := cmd.Output()
+	diagnostics.flush()
 	if errors.Is(err, exec.ErrNotFound) {
 		log.Printf("[ffprobe] программа не установлена, пропускаю проверку видео")
 		return nil
@@ -1455,6 +1475,9 @@ func probeVideo(parent context.Context, result *downloadResult) error {
 	}
 	if ctx.Err() != nil {
 		return errors.New("ffprobe не завершил проверку видео за 30 секунд")
+	}
+	if truncated {
+		return errInvalidVideo
 	}
 	if err != nil {
 		// AVERROR_INVALIDDATA означает повреждённый файл, а не сбой запуска ffprobe.
@@ -1648,6 +1671,8 @@ func rutubeURL(base, query string) string {
 	return base
 }
 
+const domainStart = `(?:^|[^\pL\pN_-])`
+
 // sourcePatterns — известные встраиваемые плееры страниц-агрегаторов:
 // первое совпадение выигрывает, от точных «плеерных» якорей к запасным
 var sourcePatterns = []struct {
@@ -1656,7 +1681,7 @@ var sourcePatterns = []struct {
 }{
 	{
 		// VK Видео: параметры embed-плеера video_ext.php в любом порядке
-		regexp.MustCompile(`vk(?:video)?\.(?:ru|com)/video_ext\.php\?([^"'\s<\\]+)`),
+		regexp.MustCompile(domainStart + `vk(?:video)?\.(?:ru|com)/video_ext\.php\?([^"'\s<\\]+)`),
 		func(m []string) string {
 			query, _, _ := strings.Cut(m[1], "#")
 			vals, _ := url.ParseQuery(strings.ReplaceAll(query, "&amp;", "&"))
@@ -1664,27 +1689,27 @@ var sourcePatterns = []struct {
 		},
 	},
 	{
-		regexp.MustCompile(`vk(?:video)?\.(?:ru|com)/video(-?\d+)_(\d+)(?:$|[/?#&"'\s<>\\])`),
+		regexp.MustCompile(domainStart + `vk(?:video)?\.(?:ru|com)/video(-?\d+)_(\d+)(?:$|[/?#&"'\s<>\\])`),
 		func(m []string) string { return vkSourceURL(m[1], m[2]) },
 	},
 	{
-		regexp.MustCompile(`rutube\.ru/(?:video|(?:play/)?embed)/([0-9a-z]{32})` + rutubeTail),
+		regexp.MustCompile(domainStart + `rutube\.ru/(?:video|(?:play/)?embed)/([0-9a-z]{32})` + rutubeTail),
 		func(m []string) string { return rutubeURL("https://rutube.ru/video/"+m[1]+"/", m[2]) },
 	},
 	{
-		regexp.MustCompile(`rutube\.ru/(?:play|video)/embed/([0-9]+)` + rutubeTail),
+		regexp.MustCompile(domainStart + `rutube\.ru/(?:play|video)/embed/([0-9]+)` + rutubeTail),
 		func(m []string) string { return rutubeURL("https://rutube.ru/play/embed/"+m[1], m[2]) },
 	},
 	{
-		regexp.MustCompile(`(?:dzen\.ru|zen\.yandex\.ru)/video/watch/([A-Za-z0-9_-]+)`),
+		regexp.MustCompile(domainStart + `(?:dzen\.ru|zen\.yandex\.ru)/video/watch/([A-Za-z0-9_-]+)`),
 		func(m []string) string { return "https://dzen.ru/video/watch/" + m[1] },
 	},
 	{
-		regexp.MustCompile(`(?:ok|odnoklassniki)\.ru/video(?:embed)?/(\d+(?:-\d+)*)(?:$|[/?#&"'\s<>\\])`),
+		regexp.MustCompile(domainStart + `(?:ok|odnoklassniki)\.ru/video(?:embed)?/(\d+(?:-\d+)*)(?:$|[/?#&"'\s<>\\])`),
 		func(m []string) string { return "https://ok.ru/video/" + m[1] },
 	},
 	{
-		regexp.MustCompile(`(?:youtube\.com/(?:watch\?v=|embed/|shorts/)|youtu\.be/)([\w-]{11})`),
+		regexp.MustCompile(domainStart + `(?:youtube\.com/(?:watch\?v=|embed/|shorts/)|youtu\.be/)([\w-]{11})(?:$|[/?#&"'\s<>\\])`),
 		func(m []string) string { return "https://www.youtube.com/watch?v=" + m[1] },
 	},
 }
@@ -1706,7 +1731,14 @@ func findSourceURL(body string) string {
 	for _, text := range variants {
 		for _, player := range playerRe.FindAllStringSubmatch(text, -1) {
 			// В прямой ссылке %26 и %2B могут быть частью значения параметра.
-			raw := html.UnescapeString(player[1])
+			raw := player[1]
+			if strings.Contains(raw, `\`) {
+				var decoded string
+				if json.Unmarshal([]byte(`"`+raw+`"`), &decoded) == nil {
+					raw = decoded
+				}
+			}
+			raw = html.UnescapeString(raw)
 			if src := sourceURL(raw); src != "" {
 				return src
 			}
@@ -1779,12 +1811,14 @@ func publicIP(ip netip.Addr) bool {
 	return true
 }
 
+var lookupNetIP = net.DefaultResolver.LookupNetIP
+
 func checkDownloadURL(ctx context.Context, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" {
 		return errors.New("недопустимая ссылка")
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
+	ips, err := lookupNetIP(ctx, "ip", u.Hostname())
 	if err != nil {
 		return fmt.Errorf("не удалось определить адрес сервера: %w", err)
 	}
@@ -2047,6 +2081,7 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		args = append(args, "--", url)
 
 		out, err := runYtDlpDownload(ctx, dir, args, onProgress)
+		mergeFailed := errors.Is(err, errInvalidVideo)
 		if err == nil {
 			r, size, resultErr := readDownloadResult(dir)
 			if resultErr == nil {
@@ -2088,8 +2123,15 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 					break
 				}
 				audio = strings.TrimSpace(audio)
-				if errors.Is(err, errVideoTooLarge) && audio != "" {
-					videoFits, audioFits := splitTracksFit(dir, id, audio)
+				if audio != "" && (mergeFailed || errors.Is(err, errVideoTooLarge)) {
+					videoPath, audioFits := splitTracksFit(dir, id, audio)
+					videoFits := videoPath != ""
+					if videoFits && mergeFailed {
+						// Ошибку склейки мог вызвать повреждённый звук.
+						_, lookupErr := exec.LookPath("ffprobe")
+						videoFits = lookupErr == nil && probeVideo(ctx, &downloadResult{filePath: videoPath}) == nil
+						audioFits = false
+					}
 					if videoFits && !audioFits {
 						id = audio
 					}
@@ -2111,21 +2153,22 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 		var ytErr *ytDlpUserError
 		if errors.As(err, &ytErr) {
 			msg := strings.ToLower(ytErr.msg)
-			if !strings.HasPrefix(msg, "postprocessing:") {
-				if rejected != nil && strings.Contains(msg, "requested format is not available") {
-					lastErr = rejected
-					if retryingMerge {
-						continue
-					}
-				}
-				// format.txt появляется только после получения метаданных и выбора дорожек.
+			if strings.HasPrefix(msg, "postprocessing:") {
+				continue
+			}
+			if rejected != nil && strings.Contains(msg, "requested format is not available") {
+				lastErr = rejected
 				if retryingMerge {
-					if _, err := os.Stat(filepath.Join(dir, "format.txt")); err == nil {
-						continue
-					}
+					continue
 				}
+			}
+			if !retryingMerge {
 				break
 			}
+		}
+		// До выбора дорожек смена качества не исправит сбой загрузчика.
+		if _, statErr := os.Stat(filepath.Join(dir, "format.txt")); statErr != nil {
+			break
 		}
 	}
 
@@ -2139,10 +2182,10 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 }
 
 // yt-dlp оставляет готовую дорожку в файле <название>.f<ID>.<расширение>.
-func splitTracksFit(dir, video, audio string) (videoFits, audioFits bool) {
+func splitTracksFit(dir, video, audio string) (videoPath string, audioFits bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return false, false
+		return "", false
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -2156,12 +2199,12 @@ func splitTracksFit(dir, video, audio string) (videoFits, audioFits bool) {
 			continue
 		}
 		if isVideo {
-			videoFits = true
+			videoPath = filepath.Join(dir, name)
 		} else {
 			audioFits = true
 		}
 	}
-	return videoFits, audioFits
+	return videoPath, audioFits
 }
 
 // truncateUTF8 обрезает строку до max байт, не разрывая UTF-8 символ

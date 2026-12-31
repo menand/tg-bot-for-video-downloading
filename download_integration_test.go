@@ -106,16 +106,18 @@ func TestVideoWithoutPackets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Оставляем заголовок с видеодорожкой и длительностью, но без самих пакетов.
+	// Проверяем и обрыв после первых пакетов, и заголовок без данных.
 	offset := bytes.Index(data, []byte("mdat"))
 	if offset < 0 {
 		t.Fatal("в MP4 нет блока mdat")
 	}
-	if err := os.Truncate(path, int64(offset+4)); err != nil {
-		t.Fatal(err)
-	}
-	if err := probeVideo(t.Context(), &downloadResult{filePath: path}); !errors.Is(err, errInvalidVideo) {
-		t.Fatalf("видео без пакетов: %v", err)
+	for _, size := range []int{offset + 4 + (len(data)-offset-4)*3/4, offset + 4} {
+		if err := os.Truncate(path, int64(size)); err != nil {
+			t.Fatal(err)
+		}
+		if err := probeVideo(t.Context(), &downloadResult{filePath: path}); !errors.Is(err, errInvalidVideo) {
+			t.Fatalf("обрыв на %d байтах: %v", size, err)
+		}
 	}
 }
 
@@ -217,6 +219,7 @@ func TestSplitFormatLadder(t *testing.T) {
 	}{
 		{"превышение размера", bigVideo, "", 1, 2},
 		{"повреждённое видео", bigVideo, "", 1, 2},
+		{"повреждённый звук", "", bigAudio, 2, 1},
 		{"слишком большой звук", "", bigAudio, 2, 1},
 		{"звук без Content-Length", "", bigAudio, 2, 1},
 	} {
@@ -251,7 +254,7 @@ func TestSplitFormatLadder(t *testing.T) {
 						io.Copy(w, f)
 						return
 					}
-					if tc.name != "повреждённое видео" {
+					if tc.name != "повреждённое видео" && tc.name != "повреждённый звук" {
 						w.Header().Set("Content-Length", fmt.Sprint(maxFileSize+1))
 						w.WriteHeader(http.StatusOK)
 						return
