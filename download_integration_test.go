@@ -50,6 +50,24 @@ func TestMissingFragment(t *testing.T) {
 	if r != nil || !errors.As(err, &ytErr) || (!strings.Contains(ytErr.msg, "fragment") && !strings.Contains(ytErr.msg, "404")) {
 		t.Fatalf("пропуск среднего фрагмента: %+v %v", r, err)
 	}
+
+	// В старшем качестве по-прежнему нет list1.ts, младшему достаточно list0.ts.
+	const master = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=128x72
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360
+list.m3u8
+`
+	const low = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nlist0.ts\n#EXT-X-ENDLIST\n"
+	for name, body := range map[string]string{"master.m3u8": master, "low.m3u8": low} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err = downloadVideoFormats(ctx, s.URL+"/master.m3u8", nil, "")
+	if err != nil || r.height != 72 || r.duration != time.Second {
+		t.Fatalf("запасное качество после 404 на фрагменте: %+v %v", r, err)
+	}
 }
 
 func TestUnknownContentLength(t *testing.T) {
@@ -93,6 +111,29 @@ func TestInvalidVideo(t *testing.T) {
 	r, err := downloadVideoFormats(t.Context(), s.URL+"/small.mp4", nil, "")
 	if r != nil || !errors.Is(err, errInvalidVideo) {
 		t.Fatalf("повреждённое видео: %+v %v", r, err)
+	}
+}
+
+func TestStillImageAsVideo(t *testing.T) {
+	for _, codec := range []string{"mjpeg", "png"} {
+		t.Run(codec, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+				"color=size=128x72", "-frames:v", "1", "-c:v", codec, "-threads", "1", "-f", "image2pipe", "-")
+			data, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Write(data)
+			}))
+			defer s.Close()
+			useTempDownloadDir(t)
+			r, err := downloadVideoFormats(t.Context(), s.URL+"/preview.mp4", nil, "")
+			if r != nil || !errors.Is(err, errInvalidVideo) {
+				t.Fatalf("одиночное изображение: %+v, %v", r, err)
+			}
+		})
 	}
 }
 
@@ -229,6 +270,9 @@ func TestSplitFormatLadder(t *testing.T) {
 		wantVideo, wantAudio int32
 	}{
 		{"превышение размера", bigVideo, "", 1, 2},
+		{"отказ видео", bigVideo, "", 1, 1},
+		{"видео удалено", bigVideo, "", 1, 1},
+		{"отказ звука", "", bigAudio, 2, 1},
 		{"повреждённое видео", bigVideo, "", 1, 2},
 		{"повреждённый звук", "", bigAudio, 2, 1},
 		{"слишком большой звук", "", bigAudio, 2, 1},
@@ -253,6 +297,14 @@ func TestSplitFormatLadder(t *testing.T) {
 					fmt.Fprint(w, mpd)
 				case "/large.mp4":
 					large.Add(1)
+					if tc.name == "видео удалено" {
+						http.NotFound(w, r)
+						return
+					}
+					if tc.name == "отказ видео" || tc.name == "отказ звука" {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
 					if tc.name == "звук без Content-Length" {
 						f, err := os.Open(high)
 						if err != nil {

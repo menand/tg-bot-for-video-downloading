@@ -55,9 +55,10 @@ var (
 	vkVideoID         = regexp.MustCompile(`^[1-9][0-9]*$`)
 	downloadDirName   = regexp.MustCompile(`^tg-video-[0-9]+$`)
 	formatIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9_.:@-]{1,128}$`)
+	trackHTTPError    = regexp.MustCompile(`(?:unable to download video data|\[download\] got error): http error 40[34]\b`)
 	// страница-агрегатор Яндекс.Видео: сам yt-dlp её не разбирает (его
 	// экстрактор отстал от вёрстки) — источник достаём со страницы сами
-	yandexVideoRe = regexp.MustCompile(`^https?://(?:www\.)?yandex\.\w{2,3}(?:\.(?:am|ge|il|tr))?/video/(?:touch/)?(?:preview|watch)`)
+	yandexVideoRe = regexp.MustCompile(`^(?i:https?://(?:www\.)?yandex\.\w{2,3}(?:\.(?:am|ge|il|tr))?)/video/(?:touch/)?(?:preview|watch)`)
 	startTime     time.Time
 	adminChatID   int64
 	shutdownFunc  context.CancelFunc
@@ -78,7 +79,8 @@ var (
 )
 
 type botSettings struct {
-	StartupNotify bool `json:"startup_notify"`
+	StartupNotify   bool    `json:"startup_notify"`
+	HandledCommands []int64 `json:"handled_commands,omitempty"`
 }
 
 var (
@@ -318,6 +320,32 @@ func privateAdmin(userID, chatID int64) bool {
 	return isAdmin(userID) && chatID == userID
 }
 
+func parseAllowedUserIDs(idsStr string) map[int64]struct{} {
+	if idsStr == "" {
+		log.Printf("ALLOWED_USER_IDS не задан — скачивание открыто для всех пользователей")
+		return nil
+	}
+	ids := make(map[int64]struct{})
+	for _, p := range strings.Split(idsStr, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(p, 10, 64)
+		if err != nil || id <= 0 {
+			log.Printf("ВНИМАНИЕ: ALLOWED_USER_IDS: %q не является положительным ID — пропускаю", p)
+			continue
+		}
+		ids[id] = struct{}{}
+	}
+	if len(ids) == 0 {
+		log.Printf("ВНИМАНИЕ: ALLOWED_USER_IDS задан, но ни один ID не распознан — скачивание доступно только админу")
+	} else {
+		log.Printf("Белый список пользователей: %d ID", len(ids))
+	}
+	return ids
+}
+
 func userAllowed(userID int64) bool {
 	if allowedUserIDs == nil {
 		return true
@@ -519,28 +547,7 @@ func main() {
 
 	adminChatID = parseAdminID(os.Getenv("ADMIN_CHAT_ID"))
 
-	if idsStr := os.Getenv("ALLOWED_USER_IDS"); idsStr != "" {
-		allowedUserIDs = make(map[int64]struct{})
-		for _, p := range strings.Split(idsStr, ",") {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-			id, err := strconv.ParseInt(p, 10, 64)
-			if err != nil {
-				log.Printf("ВНИМАНИЕ: ALLOWED_USER_IDS: %q не парсится как число — пропускаю", p)
-				continue
-			}
-			allowedUserIDs[id] = struct{}{}
-		}
-		if len(allowedUserIDs) == 0 {
-			log.Printf("ВНИМАНИЕ: ALLOWED_USER_IDS задан, но ни один ID не распознан — скачивание доступно только админу")
-		} else {
-			log.Printf("Белый список пользователей: %d ID", len(allowedUserIDs))
-		}
-	} else {
-		log.Printf("ALLOWED_USER_IDS не задан — скачивание открыто для всех пользователей")
-	}
+	allowedUserIDs = parseAllowedUserIDs(os.Getenv("ALLOWED_USER_IDS"))
 
 	// PyInstaller-бинарь yt-dlp при холодном старте на слабом VPS распаковывается десятки секунд
 	ytVer := ytDlpVersion(context.Background(), 60*time.Second)
@@ -562,16 +569,18 @@ func main() {
 		log.Fatalf("Ошибка подготовки каталога скачиваний: %v", err)
 	}
 
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/start", bot.MatchTypeExact, startCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/help", bot.MatchTypeExact, helpCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/myid", bot.MatchTypeExact, myidCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/stats", bot.MatchTypeExact, statsCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/status", bot.MatchTypeExact, statusCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/shutdown", bot.MatchTypeExact, shutdownCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/log", bot.MatchTypeExact, logCmd)
-	b.RegisterHandler(bot.HandlerTypeMessageText, "/notify", bot.MatchTypeExact, notifyCmd)
-
+	registerCommands(b)
 	startBot(ctx, b, ytVer)
+}
+
+func registerCommands(b *bot.Bot) {
+	for name, handler := range map[string]bot.HandlerFunc{
+		"start": startCmd, "help": helpCmd, "myid": myidCmd, "stats": statsCmd,
+		"status": statusCmd, "log": logCmd, "notify": settingsCmd, "shutdown": settingsCmd,
+	} {
+		b.RegisterHandler(bot.HandlerTypeMessageText, "/"+name, bot.MatchTypeExact, handler)
+		b.RegisterHandler(bot.HandlerTypeMessageText, name, bot.MatchTypeCommandStartOnly, handler)
+	}
 }
 
 func startBot(ctx context.Context, b *bot.Bot, ytVer string) {
@@ -683,20 +692,20 @@ func statusCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 		active, maxConcurrentDownloads, ytVer, formatUptimeShort(time.Since(startTime))))
 }
 
-func shutdownCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
-	if !isAdmin(senderID(update)) {
-		return
-	}
-	reply(ctx, b, update.Message.Chat.ID, "Завершаю процесс. В Docker с автоматическим перезапуском бот запустится снова.")
-	log.Println("Запрошена остановка через /shutdown")
-	shutdownFunc()
-}
-
 func logCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if update.Message == nil || !privateAdmin(senderID(update), update.Message.Chat.ID) {
 		return
 	}
 	if time.Now().Before(chatPauseUntil(update.Message.Chat.ID)) {
+		return
+	}
+	select {
+	case sendSem <- struct{}{}:
+		defer func() { <-sendSem }()
+	case <-ctx.Done():
+		return
+	}
+	if ctx.Err() != nil || time.Now().Before(chatPauseUntil(update.Message.Chat.ID)) {
 		return
 	}
 	log.Printf("[cmd] /log запрошен админом")
@@ -727,21 +736,46 @@ func logCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	}
 }
 
-func notifyCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
+func settingsCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if !isAdmin(senderID(update)) {
 		return
 	}
+	msg := update.Message
+	// Длина команды с именем бота одинакова в ASCII и в единицах UTF-16 Telegram.
+	for _, entity := range msg.Entities {
+		if entity.Type == models.MessageEntityTypeBotCommand && entity.Offset == 0 && entity.Length != len(msg.Text) {
+			return
+		}
+	}
+	shutdown := strings.HasPrefix(msg.Text, "/shutdown")
 	settingsMu.Lock()
-	settings.StartupNotify = !settings.StartupNotify
+	if slices.Contains(settings.HandledCommands, update.ID) {
+		settingsMu.Unlock()
+		return
+	}
+	previous := settings
+	// После перезапуска может вернуться вся последняя порция getUpdates.
+	const batchSize = 100
+	recent := previous.HandledCommands
+	settings.HandledCommands = append([]int64{update.ID}, recent[:min(batchSize-1, len(recent))]...)
+	if !shutdown {
+		settings.StartupNotify = !settings.StartupNotify
+	}
 	err := saveSettings()
 	if err != nil {
-		settings.StartupNotify = !settings.StartupNotify
+		settings = previous
 	}
 	enabled := settings.StartupNotify
 	settingsMu.Unlock()
 
 	if err != nil {
-		reply(ctx, b, update.Message.Chat.ID, fmt.Sprintf("Не удалось сохранить настройку: %v", err))
+		reply(ctx, b, msg.Chat.ID, fmt.Sprintf("Команда не выполнена. Не удалось сохранить настройки: %v", err))
+		return
+	}
+	if shutdown {
+		reply(ctx, b, msg.Chat.ID, "Завершаю процесс. В Docker с автоматическим перезапуском бот запустится снова.")
+		log.Println("Запрошена остановка через /shutdown")
+		shutdownFunc()
 		return
 	}
 
@@ -756,6 +790,14 @@ func notifyCmd(ctx context.Context, b *bot.Bot, update *models.Update) {
 func defaultHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
 	if update.Message == nil {
 		return
+	}
+
+	// Команды с нашим именем уже обработаны в registerCommands.
+	for _, e := range update.Message.Entities {
+		if e.Type == models.MessageEntityTypeBotCommand && e.Offset == 0 && e.Length > 0 &&
+			e.Length <= len(update.Message.Text) && strings.Contains(update.Message.Text[:e.Length], "@") {
+			return
+		}
 	}
 
 	text := strings.TrimSpace(update.Message.Text)
@@ -1470,7 +1512,7 @@ func probeStream(ctx context.Context, result *downloadResult, ignoreEdits bool) 
 		"-select_streams", "V:0",
 		"-ignore_editlist", strconv.FormatBool(ignoreEdits),
 		"-count_packets",
-		"-show_entries", "stream=codec_type,nb_read_packets,nb_frames:format=format_name,duration",
+		"-show_entries", "stream=codec_type,nb_read_packets,nb_frames:format=format_name,duration:format_tags=major_brand",
 		"-show_error", "-of", "json", result.filePath,
 	)
 	// При обрыве потока ffprobe может завершиться успешно и сообщить об ошибке только в stderr.
@@ -1507,6 +1549,9 @@ func probeStream(ctx context.Context, result *downloadResult, ignoreEdits bool) 
 		Format struct {
 			Name     string `json:"format_name"`
 			Duration string
+			Tags     struct {
+				MajorBrand string `json:"major_brand"`
+			}
 		}
 	}
 	if err := json.Unmarshal(output, &meta); err != nil {
@@ -1514,6 +1559,16 @@ func probeStream(ctx context.Context, result *downloadResult, ignoreEdits bool) 
 	}
 	if len(meta.Streams) == 0 || meta.Streams[0].CodecType != "video" || meta.Streams[0].Packets < 1 {
 		return errInvalidVideo
+	}
+	// ffprobe считает одиночную картинку видеопотоком из одного пакета.
+	if meta.Streams[0].Packets == 1 {
+		switch meta.Format.Name {
+		case "image2", "image2pipe", "gif", "apng":
+			return errInvalidVideo
+		}
+		if strings.HasSuffix(meta.Format.Name, "_pipe") || meta.Format.Tags.MajorBrand == "avif" {
+			return errInvalidVideo
+		}
 	}
 	if seconds, err := strconv.ParseFloat(meta.Format.Duration, 64); result.duration == 0 && err == nil && seconds > 0 {
 		result.duration = time.Duration(seconds * float64(time.Second))
@@ -1674,6 +1729,8 @@ watch:
 	return outputBuf.String(), err
 }
 
+var youtubeID = regexp.MustCompile(`^[a-zA-Z0-9_-]{11}$`)
+var encodedSourceRe = regexp.MustCompile(`(?i)(?:^|[\s"'<>(=#])((?:%3ciframe\b|(?:https?%3a)?%2f%2f)[^"'<>\s&]*)`)
 var playerRe = regexp.MustCompile(`(?i)(?:<iframe\b[^>]*?\s+src\s*=\s*|["']embedUrl["']\s*:\s*)["']([^"'<>]+)["']`)
 var escapedURLRe = regexp.MustCompile(`["'][^"'<>\s]*\\[^"'<>\s]*["']`)
 
@@ -1695,7 +1752,7 @@ func rutubeURL(base, query string) string {
 }
 
 // Домен с поддоменами должен начинать адрес, а не встречаться в пути другого сайта.
-const domainStart = `(?:^|[\s"'<>]|(?:^|[\s"'<>(=])(?i:https?:)?//)(?:[\w-]+\.)*`
+const domainStart = `(?i)(?:^|[\s"'<>]|(?:^|[\s"'<>(=])(?:https?:)?//)(?:[\w-]+\.)*`
 
 // sourcePatterns — известные встраиваемые плееры страниц-агрегаторов:
 // первое совпадение выигрывает, от точных «плеерных» якорей к запасным
@@ -1733,8 +1790,18 @@ var sourcePatterns = []struct {
 		func(m []string) string { return "https://ok.ru/video/" + m[1] },
 	},
 	{
-		regexp.MustCompile(domainStart + `(?:youtube\.com/(?:watch\?v=|embed/|shorts/)|youtu\.be/)([\w-]{11})(?:$|[/?#&"'\s<>\\])`),
-		func(m []string) string { return "https://www.youtube.com/watch?v=" + m[1] },
+		regexp.MustCompile(domainStart + `(?:youtube\.com/watch\?([^#"'\s<>\\]+)|(?:youtube\.com/(?:embed/|shorts/)|youtu\.be/)([\w-]{11})(?:$|[/?#&"'\s<>\\]))`),
+		func(m []string) string {
+			id := m[2]
+			if m[1] != "" {
+				values, _ := url.ParseQuery(strings.ReplaceAll(m[1], "&amp;", "&"))
+				id = values.Get("v")
+			}
+			if !youtubeID.MatchString(id) {
+				return ""
+			}
+			return "https://www.youtube.com/watch?v=" + id
+		},
 	},
 }
 
@@ -1747,7 +1814,7 @@ func findSourceURL(body string) string {
 		variants = append(variants, unescaped)
 	}
 	for _, text := range variants {
-		if decoded := unescapePercent(text); !slices.Contains(variants, decoded) {
+		if decoded := nestedSources(text); decoded != "" && !slices.Contains(variants, decoded) {
 			variants = append(variants, decoded)
 		}
 	}
@@ -1769,7 +1836,7 @@ func findSourceURL(body string) string {
 			if src := sourceURL(raw); src != "" {
 				return src
 			}
-			if decoded := unescapePercent(raw); decoded != raw {
+			if decoded := nestedSources(raw); decoded != "" {
 				if src := sourceURL(decoded); src != "" {
 					return src
 				}
@@ -1795,24 +1862,17 @@ func sourceURL(text string) string {
 	return ""
 }
 
-// unescapePercent мягко раскодирует percent-последовательности (%XX):
-// невалидные вхождения («100%», «%zz») остаются как есть — url.PathUnescape
-// спотыкается о любую «%» в CSS/JS страницы и отказывается целиком
-func unescapePercent(s string) string {
+// Декодируем вложенные адреса отдельно, иначе %26 внутри значения создаст новый параметр.
+func nestedSources(s string) string {
 	if !strings.Contains(s, "%") {
-		return s
+		return ""
 	}
 	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '%' && i+2 < len(s) {
-			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
-				b.WriteByte(byte(v))
-				i += 2
-				continue
-			}
+	for _, match := range encodedSourceRe.FindAllStringSubmatch(s, -1) {
+		if decoded, err := url.PathUnescape(match[1]); err == nil {
+			b.WriteString(decoded)
+			b.WriteByte('\n')
 		}
-		b.WriteByte(s[i])
 	}
 	return b.String()
 }
@@ -2113,10 +2173,6 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 			r, size, resultErr := readDownloadResult(dir)
 			if resultErr == nil {
 				resultErr = probeVideo(ctx, r)
-				if resultErr != nil && !errors.Is(resultErr, errInvalidVideo) {
-					lastErr = resultErr
-					break
-				}
 			}
 			if resultErr == nil {
 				// В отдельном каталоге этой попытки оставляем только проверенный файл.
@@ -2136,74 +2192,74 @@ func downloadVideoFormats(ctx context.Context, url string, onProgress progressFu
 			}
 			err = resultErr
 			log.Printf("[yt-dlp] попытка %d: пригодного файла нет (url=%s, err=%v)", i+1, url, resultErr)
+			if !errors.Is(err, errInvalidVideo) && !errors.Is(err, errVideoTooLarge) {
+				lastErr = err
+				break
+			}
 		} else if !errors.Is(err, errVideoTooLarge) {
 			log.Printf("[yt-dlp] попытка %d неудача: url=%s sort=%s err=%v вывод=%q", i+1, url, sortKey, err, truncateStr(strings.TrimSpace(out), 500))
 		}
 		lastErr = err
-		if errors.Is(err, errVideoTooLarge) || errors.Is(err, errInvalidVideo) {
-			rejected = err
-			// До скачивания yt-dlp пишет ID видео, признак альтернатив и ID отдельного звука.
-			if data, readErr := os.ReadFile(filepath.Join(dir, "format.txt")); readErr == nil {
-				id, rest, ok := strings.Cut(string(data), "\n")
-				second, audio, _ := strings.Cut(rest, "\n")
-				if ok && id != "" && second == "" {
-					break
-				}
-				audio = strings.TrimSpace(audio)
-				if audio != "" && (mergeFailed || errors.Is(err, errVideoTooLarge)) {
-					videoPath, audioFits := splitTracksFit(dir, id, audio)
-					videoFits := videoPath != ""
-					if videoFits && mergeFailed {
-						// Ошибку склейки мог вызвать повреждённый звук.
-						if _, lookupErr := exec.LookPath("ffprobe"); lookupErr != nil {
-							lastErr = fmt.Errorf("не удалось найти ffprobe: %w", lookupErr)
-							break
-						}
-						probeErr := probeVideo(ctx, &downloadResult{filePath: videoPath})
-						if probeErr != nil && !errors.Is(probeErr, errInvalidVideo) {
-							lastErr = probeErr
-							break
-						}
-						videoFits = probeErr == nil
-						audioFits = false
-					}
-					if videoFits && !audioFits {
-						id = audio
-					}
-					if videoFits && !audioRetried && formatIDPattern.MatchString(audio) {
-						// При превышении после склейки вернём исходный звук на следующем качестве.
-						if audioFits {
-							retryFilters = excluded + `[format_id!="` + audio + `"]`
-						}
-						sortKeys = slices.Insert(sortKeys, i+1, sortKey)
-						audioRetried = true
-					}
-				}
-				if formatIDPattern.MatchString(id) {
-					excluded += `[format_id!="` + id + `"]`
-				}
-			}
-			continue
-		}
 		var ytErr *ytDlpUserError
+		var msg string
 		if errors.As(err, &ytErr) {
-			msg := strings.ToLower(ytErr.msg)
-			if strings.HasPrefix(msg, "postprocessing:") {
-				continue
-			}
+			msg = strings.ToLower(ytErr.msg)
 			if rejected != nil && strings.Contains(msg, "requested format is not available") {
 				lastErr = rejected
 				if retryingMerge {
 					continue
 				}
-			}
-			if !retryingMerge {
 				break
 			}
 		}
-		// До выбора дорожек смена качества не исправит сбой загрузчика.
-		if _, statErr := os.Stat(filepath.Join(dir, "format.txt")); statErr != nil {
+		// Без выбранной дорожки и альтернатив смена качества бесполезна.
+		data, readErr := os.ReadFile(filepath.Join(dir, "format.txt"))
+		id, rest, _ := strings.Cut(string(data), "\n")
+		second, audio, _ := strings.Cut(rest, "\n")
+		if readErr != nil || id == "" || second == "" {
 			break
+		}
+		trackFailed := trackHTTPError.MatchString(msg)
+		tooLarge := errors.Is(err, errVideoTooLarge)
+		if !trackFailed && !tooLarge && !errors.Is(err, errInvalidVideo) {
+			if strings.HasPrefix(msg, "postprocessing:") || retryingMerge {
+				continue
+			}
+			break
+		}
+		rejected = err
+		audio = strings.TrimSpace(audio)
+		if audio != "" && (mergeFailed || tooLarge || trackFailed) {
+			videoPath, audioFits := splitTracksFit(dir, id, audio)
+			videoFits := videoPath != ""
+			if videoFits && mergeFailed {
+				// Ошибку склейки мог вызвать повреждённый звук.
+				if _, lookupErr := exec.LookPath("ffprobe"); lookupErr != nil {
+					lastErr = fmt.Errorf("не удалось найти ffprobe: %w", lookupErr)
+					break
+				}
+				probeErr := probeVideo(ctx, &downloadResult{filePath: videoPath})
+				if probeErr != nil && !errors.Is(probeErr, errInvalidVideo) {
+					lastErr = probeErr
+					break
+				}
+				videoFits = probeErr == nil
+				audioFits = false
+			}
+			if videoFits && !audioFits {
+				id = audio
+			}
+			if videoFits && !audioRetried && formatIDPattern.MatchString(audio) {
+				// При превышении после склейки вернём исходный звук на следующем качестве.
+				if audioFits {
+					retryFilters = excluded + `[format_id!="` + audio + `"]`
+				}
+				sortKeys = slices.Insert(sortKeys, i+1, sortKey)
+				audioRetried = true
+			}
+		}
+		if formatIDPattern.MatchString(id) {
+			excluded += `[format_id!="` + id + `"]`
 		}
 	}
 

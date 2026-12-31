@@ -115,8 +115,12 @@ def deploy():
         run(*COMPOSE, "config", "-q", data=spec)
         # В сборку попадают только файлы проверяемого коммита, без .env и data.
         archive = subprocess.check_output(["git", "archive", new])
-        run("docker", "build", "--build-arg", "DEPLOY_COMMIT=" + new,
-            "-t", IMAGE + ":candidate", "-", data=archive, timeout=1200)
+        try:
+            run("docker", "build", "--build-arg", "DEPLOY_COMMIT=" + new,
+                "-t", IMAGE + ":candidate", "-", data=archive, timeout=1200)
+        except subprocess.SubprocessError:
+            FAILED.write_text(new)
+            raise
         stage = f"сохранение версии {old[:8]}"
         cid = run("docker", "compose", "-p", PROJECT, "ps", "-q", "bot")
         previous = run("docker", "inspect", "-f", "{{.Image}}", cid)

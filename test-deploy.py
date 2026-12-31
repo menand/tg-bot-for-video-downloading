@@ -56,8 +56,10 @@ services:
         with patch.object(deploy, "PROJECT", project), patch.object(deploy, "IMAGE", image), \
                 patch.object(deploy, "COMPOSE", compose + ["-f", "-"]), patch.object(deploy, "urlopen", telegram):
             assert deploy.deploy() == 0 and not messages
-            commit(source, "RUN false\n")
+            broken = commit(source, "RUN false\n")
             assert deploy.deploy() == 1 and current() == first and len(messages) == 1
+            assert deploy.FAILED.read_text() == broken
+            assert deploy.deploy() == 0 and current() == first and len(messages) == 1
             commit(source, 'CMD ["false"]\n')
             assert deploy.deploy() == 1 and current() and current() != first
             assert deploy.run("git", "rev-parse", "HEAD") == old and "откат" in messages[-1]

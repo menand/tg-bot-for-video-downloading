@@ -309,17 +309,17 @@ func TestUserAllowed(t *testing.T) {
 	t.Cleanup(func() { adminChatID, allowedUserIDs = oldAdmin, oldAllowed })
 
 	adminChatID = 0
-	allowedUserIDs = nil
+	allowedUserIDs = parseAllowedUserIDs("")
 	if !userAllowed(42) {
 		t.Error("без белого списка должно быть разрешено всем")
 	}
 
-	allowedUserIDs = map[int64]struct{}{}
-	if userAllowed(42) {
+	allowedUserIDs = parseAllowedUserIDs("0,-77,abc")
+	if allowedUserIDs == nil || len(allowedUserIDs) != 0 || userAllowed(0) || userAllowed(42) {
 		t.Error("заданный, но пустой белый список должен закрывать доступ (fail closed)")
 	}
 
-	allowedUserIDs = map[int64]struct{}{5: {}}
+	allowedUserIDs = parseAllowedUserIDs("0, 5, -77")
 	if !userAllowed(5) {
 		t.Error("пользователь из списка должен быть разрешён")
 	}
@@ -521,6 +521,51 @@ func TestFindSourceURL(t *testing.T) {
 			"плеер YouTube важнее рекомендации VK",
 			`<a href="https://vk.com/video-1_2">Ещё</a><iframe src="https://youtube.com/embed/abcdefghijk"></iframe>`,
 			"https://www.youtube.com/watch?v=abcdefghijk",
+		},
+		{
+			"параметр v после списка воспроизведения",
+			`<iframe src="//youtube.com/watch?list=PL123&amp;v=AbcDef_1-23"></iframe><a href="//vk.com/video-1_2">`,
+			"https://www.youtube.com/watch?v=AbcDef_1-23",
+		},
+		{
+			"закодированная часть значения list не создаёт параметр v",
+			`<iframe src="//youtube.com/watch?list=P%26v%3Dabcdefghijk"></iframe><iframe src="//ok.ru/video/123"></iframe>`,
+			"https://ok.ru/video/123",
+		},
+		{
+			"запасная ссылка не получает v из другого параметра",
+			`<a href="https://youtube.com/watch?list=P%26v%3Dabcdefghijk">`,
+			"",
+		},
+		{
+			"битый адрес не мешает разобрать следующую вложенную ссылку",
+			`<a href="https%3A%2F%2Fexample.org%zz"></a><a href="%2F%2Fyoutu.be%2FAbcDef_1-23">`,
+			"https://www.youtube.com/watch?v=AbcDef_1-23",
+		},
+		{
+			"вложенная ссылка YouTube декодируется один раз",
+			`<iframe src="//yastatic.net/player?url=https%3A%2F%2Fyoutube.com%2Fwatch%3Flist%3DP%2526v%253Dabcdefghijk%26v%3DAbcDef_1-23"></iframe>`,
+			"https://www.youtube.com/watch?v=AbcDef_1-23",
+		},
+		{
+			"короткая ссылка YouTube раньше рекомендации watch",
+			`<a href="https://youtu.be/AAAAAA11111">Ролик</a><a href="https://youtube.com/watch?v=BBBBBB22222">Ещё</a>`,
+			"https://www.youtube.com/watch?v=AAAAAA11111",
+		},
+		{
+			"watch раньше короткой ссылки YouTube",
+			`<a href="//youtube.com/watch?list=P&v=AAAAAA11111"></a><a href="//youtu.be/BBBBBB22222">`,
+			"https://www.youtube.com/watch?v=AAAAAA11111",
+		},
+		{
+			"регистр домена не меняет ID",
+			`<iframe src="https://WWW.YOUTUBE.COM/embed/AbcDef_1-23"></iframe><a href="//vk.com/video-1_2">`,
+			"https://www.youtube.com/watch?v=AbcDef_1-23",
+		},
+		{
+			"неверное значение v и параметр во фрагменте пропускаются",
+			`<iframe src="//youtube.com/watch?v=abcdefghijkX"></iframe><iframe src="//youtube.com/watch?list=P#&v=abcdefghijk"></iframe><iframe src="//OK.RU/video/123">`,
+			"https://ok.ru/video/123",
 		},
 		{
 			"источника нет",
@@ -754,6 +799,7 @@ func TestDownloadLadder(t *testing.T) {
 	stubDownloader(t, `
 case "$args" in
   *res:720*) dd if=/dev/zero of=large.mp4 bs=1 count=1 seek=52428800 2>/dev/null
+    printf '137\n136\n' > format.txt
     printf '{"filepath":"%s/large.mp4"}' "$PWD" > result.json
     exit 0;;
   *res:480*) ;;
@@ -766,6 +812,23 @@ esac
 	}
 	if filepath.Base(r.filePath) != "Film.final2.mp4" || r.duration != 10*time.Second || r.width != 480 || r.height != 360 {
 		t.Fatalf("неверный результат: %+v", r)
+	}
+}
+
+func TestForbiddenAudioFragment(t *testing.T) {
+	stubDownloader(t, `
+case "$args" in
+ *'-f bv[vcodec'*res:720*)
+    printf '137\n136\n140\n' > format.txt
+    echo video > film.f137.mp4
+    echo 'ERROR: [download] Got error: HTTP Error 403: Forbidden. Giving up after 10 retries'
+    exit 1;;
+ *'-f bv[format_id!="140"][vcodec'*res:720*) ;;
+ *) exit 1;;
+esac
+`+completeDownload)
+	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -867,12 +930,14 @@ func (fn roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { retur
 func TestYandexErrorPage(t *testing.T) {
 	old := sourceClient
 	defer func() { sourceClient = old }()
+	requested := false
 	sourceClient = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		requested = true
 		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(`<a href="https://vk.com/video-1_2">Ещё</a>`))}, nil
 	})}
-	const url = "https://yandex.ru/video/preview/123"
+	const url = "https://YANDEX.RU/video/preview/123"
 	got := resolveVideoSource(t.Context(), url)
-	if got != url {
+	if !requested || got != url {
 		t.Errorf("404: получено %s", got)
 	}
 }
@@ -1413,17 +1478,11 @@ func TestLongNotification(t *testing.T) {
 	}
 }
 
-func TestUnescapePercent(t *testing.T) {
-	if got := unescapePercent("100% %zz %2f%2F %0 %+1 %"); got != "100% %zz // %0 %+1 %" {
-		t.Fatal(got)
-	}
-}
-
 func TestMaxFilesizeInTitle(t *testing.T) {
 	stubDownloader(t, completeDownload+`
 case "$args" in
- *"-f best[ext=mp4]"*res:240*) echo '[download] Destination: File is larger than max-filesize.mp4';;
- *) echo '[download] File is larger than max-filesize (x)'
+ *"-f best["*res:240*) echo '[download] Destination: File is larger than max-filesize.mp4';;
+ *) printf '137\n136\n' > format.txt; echo '[download] File is larger than max-filesize (x)'
     echo '{"filepath":"'"$PWD"'/A.f140.m4a"}' > result.json;;
 esac
 `)
@@ -1436,9 +1495,9 @@ esac
 func TestSplit240BeforeMuxed(t *testing.T) {
 	stubDownloader(t, `
 case "$args" in
- *"-f best[ext=mp4]"*) echo 'ERROR: готовый файл выбран раньше 240p' >&2; exit 1;;
+ *"-f best["*) echo 'ERROR: готовый файл выбран раньше 240p' >&2; exit 1;;
  *"-f bv["*res:240*) ;;
- *) echo '[download] File is larger than max-filesize (x)'; exit 0;;
+ *) printf '137\n136\n' > format.txt; echo '[download] File is larger than max-filesize (x)'; exit 0;;
 esac
 `+completeDownload)
 	if _, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, ""); err != nil {
@@ -1503,12 +1562,12 @@ echo
 echo 'ERROR: Private video'
 exit 1`, "Private video"},
 		{"сбой после превышения размера", `case "$args" in
- *res:720*) echo '[download] File is larger than max-filesize'; exit 0;;
+ *res:720*) printf '137\n136\n' > format.txt; echo '[download] File is larger than max-filesize'; exit 0;;
  *res:480*) echo 'ERROR: Postprocessing: ffmpeg failed';;
 esac
-exit 1`, "exit status 1"},
+exit 1`, "Postprocessing: ffmpeg failed"},
 		{"форматы исчерпаны", `case "$args" in
- *res:720*) echo '[download] File is larger than max-filesize'; exit 0;;
+ *res:720*) printf '137\n136\n' > format.txt; echo '[download] File is larger than max-filesize'; exit 0;;
 esac
 echo 'ERROR: Requested format is not available'; exit 1`, errVideoTooLarge.Error()},
 	} {
@@ -1860,6 +1919,21 @@ func TestProbeVideo(t *testing.T) {
 	}
 }
 
+func TestProbeStillAVIF(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	script := `#!/bin/sh
+case "$*" in *format_tags=major_brand*) ;; *) exit 1;; esac
+echo '{"streams":[{"codec_type":"video","nb_read_packets":"1","nb_frames":"1"}],"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","tags":{"major_brand":"avif"}}}'
+`
+	if err := os.WriteFile(filepath.Join(dir, "ffprobe"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeVideo(t.Context(), &downloadResult{filePath: "cover.mp4"}); !errors.Is(err, errInvalidVideo) {
+		t.Fatalf("одиночный AVIF: %v", err)
+	}
+}
+
 func TestProbeEditedMP4(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
@@ -2169,5 +2243,139 @@ func TestInformationErrorStopsLadder(t *testing.T) {
 	tries, readErr := os.ReadFile(filepath.Join(downloadDir, "tries"))
 	if err == nil || !strings.Contains(err.Error(), "information") || readErr != nil || string(tries) != "try\n" {
 		t.Fatalf("ошибка %v, попытки %q, чтение %v", err, tries, readErr)
+	}
+}
+
+func TestCommandsAndReplay(t *testing.T) {
+	oldAdmin, oldPath, oldSettings, oldShutdown := adminChatID, settingsPath, settings, shutdownFunc
+	t.Cleanup(func() {
+		adminChatID, settingsPath, settings, shutdownFunc = oldAdmin, oldPath, oldSettings, oldShutdown
+	})
+	adminChatID, settingsPath, settings = 42, filepath.Join(t.TempDir(), "settings.json"), botSettings{StartupNotify: true}
+	stops := 0
+	shutdownFunc = func() { stops++ }
+	var answer string
+	requests := 0
+	client := telegramStub(func(r *http.Request) string {
+		if filepath.Base(r.URL.Path) == "getMe" {
+			return `{"ok":true,"result":{"id":1,"username":"ExampleBot"}}`
+		}
+		requests++
+		answer = r.FormValue("text")
+		return ""
+	})
+	b, err := bot.New("1:test", bot.WithHTTPClient(time.Minute, client), bot.WithNotAsyncHandlers(), bot.WithDefaultHandler(defaultHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerCommands(b)
+	send := func(id int64, cmd, args string) {
+		answer = ""
+		b.ProcessUpdate(t.Context(), &models.Update{ID: id, Message: &models.Message{
+			Chat: models.Chat{ID: -77}, From: &models.User{ID: 42}, Text: cmd + args,
+			Entities: []models.MessageEntity{{Type: models.MessageEntityTypeBotCommand, Length: len(cmd)}},
+		}})
+	}
+	send(1, "/help@examplebot", "")
+	if !strings.Contains(answer, "Доступные команды") {
+		t.Error("нет справки в группе")
+	}
+	before := requests
+	send(2, "/help@otherbot", "")
+	send(10, "/download@OtherBot", " https://127.0.0.1/film.mp4")
+	if requests != before {
+		t.Error("бот ответил на чужую команду или начал скачивание")
+	}
+	send(3, "/notify@examplebot", " да")
+	send(4, "/shutdown", " сейчас")
+	send(5, "/shutdown@otherbot", "")
+	if !settings.StartupNotify || stops != 0 {
+		t.Fatal("выполнена команда с аргументами или чужим именем")
+	}
+	path := settingsPath
+	settingsPath = filepath.Join(path, "missing")
+	send(6, "/notify", "")
+	send(7, "/shutdown", "")
+	if !settings.StartupNotify || stops != 0 || len(settings.HandledCommands) != 0 {
+		t.Fatal("после ошибки записи команда выполнена или помечена обработанной")
+	}
+	settingsPath = path
+	send(6, "/notify", "")
+	send(7, "/shutdown", "")
+	if settings.StartupNotify || stops != 1 {
+		t.Fatal("обычные команды не выполнились")
+	}
+	settings = botSettings{StartupNotify: true}
+	loadSettings()
+	send(6, "/notify", "")
+	send(7, "/shutdown", "")
+	if settings.StartupNotify || stops != 1 {
+		t.Error("после перезапуска повторно выполнены команды")
+	}
+	send(8, "/notify@ExampleBot", "")
+	send(9, "/shutdown@examplebot", "")
+	if !settings.StartupNotify || stops != 2 {
+		t.Error("не обработаны новые команды для бота")
+	}
+}
+
+func TestLogWaitsForSendSlot(t *testing.T) {
+	oldAdmin, oldPath, oldSem := adminChatID, logPath, sendSem
+	t.Cleanup(func() { adminChatID, logPath, sendSem = oldAdmin, oldPath, oldSem })
+	adminChatID, logPath = 42, filepath.Join(t.TempDir(), "test.log")
+	if err := os.WriteFile(logPath, []byte("тест"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		sendSem = make(chan struct{}, 1)
+		sendSem <- struct{}{}
+		sent := 0
+		b := testBot(t, func(r *http.Request) string {
+			if filepath.Base(r.URL.Path) == "sendDocument" {
+				sent++
+			}
+			return ""
+		})
+		update := &models.Update{Message: &models.Message{Chat: models.Chat{ID: 42}, From: &models.User{ID: 42}}}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		logCmd(ctx, b, update)
+		go logCmd(t.Context(), b, update)
+		synctest.Wait()
+		if sent != 0 {
+			t.Error("журнал отправлен одновременно с видео")
+		}
+		pauseChatFor(42, 5*time.Second)
+		<-sendSem
+		synctest.Wait()
+		if sent != 0 || len(sendSem) != 0 {
+			t.Error("не учтена пауза после ожидания слота")
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		logCmd(t.Context(), b, update)
+		if sent != 1 || len(sendSem) != 0 {
+			t.Error("после паузы журнал не отправлен ровно один раз")
+		}
+	})
+}
+
+func TestNoRetryWithoutAlternative(t *testing.T) {
+	for _, tc := range []struct{ name, script, want string }{
+		{"нет результата", `printf '137\n136\n' > format.txt`, "result.json"},
+		{"неверный результат", `printf '137\n136\n' > format.txt; echo broken > result.json`, "invalid character"},
+		{"до выбора дорожки", `echo 'ERROR: Postprocessing: ffmpeg failed';exit 1`, "ffmpeg failed"},
+		{"единственная дорожка", `printf '137\n\n' > format.txt; echo 'ERROR: Postprocessing: ffmpeg failed';exit 1`, "ffmpeg failed"},
+		{"отказ единственной дорожки", `printf '137\n\n' > format.txt; echo 'ERROR: unable to download video data: HTTP Error 403: Forbidden';exit 1`, "403"},
+		{"отказ страницы", `echo 'ERROR: Unable to download webpage: HTTP Error 403: Forbidden';exit 1`, "403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubDownloader(t, "echo try >> ../tries\n"+tc.script)
+			_, err := downloadVideoFormats(t.Context(), "https://example.invalid", nil, "")
+			tries, readErr := os.ReadFile(filepath.Join(downloadDir, "tries"))
+			if err == nil || !strings.Contains(err.Error(), tc.want) || readErr != nil || string(tries) != "try\n" {
+				t.Fatalf("ошибка %v, попытки %q, чтение %v", err, tries, readErr)
+			}
+		})
 	}
 }
